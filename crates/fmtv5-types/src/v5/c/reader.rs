@@ -13,10 +13,14 @@ use cynosure::site_d::triplebuffer::{
     AlignedBuffer, TripleBufReader, TripleBufWriter, triple_buffer_aligned,
 };
 use kanal::{AsyncReceiver, AsyncSender, bounded_async};
-use monoio::{FusionDriver, select};
+use monoio::buf::{IoBufMut, SliceMut};
+use monoio::{BufResult, FusionDriver, select};
 
 use super::chunk::Chunk;
-use crate::v5::c::{ALIGNMENT, BLOCK_SIZE, GATES_PER_BLOCK, HEADER_SIZE, HeaderV5c, padded_size};
+use crate::v5::c::{
+    ALIGNMENT, BLOCK_SIZE, BLOCKS_PER_DISK_BUFFER, GATES_PER_BLOCK, HEADER_SIZE, HeaderV5c,
+    padded_size,
+};
 
 // Triple-buffer geometry.
 //
@@ -33,6 +37,14 @@ const BUFFER_SIZE: usize = 4 * 1024 * 1024;
 /// offset, and the length to all be multiples of this.
 const BUFFER_ALIGN: usize = 4096;
 
+// The consumer hands out whole blocks from each published buffer, so a full
+// buffer must hold a whole number of blocks, and the gate region (which starts
+// on an `ALIGNMENT` boundary) must start on an O_DIRECT boundary so the first
+// buffer begins exactly at the first block.
+const _: () = assert!(BUFFER_SIZE.is_multiple_of(BLOCK_SIZE));
+const _: () = assert!(BUFFER_SIZE / BLOCK_SIZE == BLOCKS_PER_DISK_BUFFER);
+const _: () = assert!(ALIGNMENT.is_multiple_of(BUFFER_ALIGN));
+
 /// Reader for v5c format files with triple-buffered io_uring
 pub struct ReaderV5c {
     header: HeaderV5c,
@@ -46,6 +58,9 @@ pub struct ReaderV5c {
     // Current state
     cur_buf: Option<AlignedBuffer<u8>>,
     bytes_remaining: u64, // Always multiple of BLOCK_SIZE
+    /// Set once a published buffer failed validation. The stream position is
+    /// then unknown, so every later call reports an error instead of data.
+    stream_failed: bool,
 }
 
 impl ReaderV5c {
@@ -149,6 +164,7 @@ impl ReaderV5c {
             io_jh: Some(jh),
             cur_buf: None,
             bytes_remaining: gate_region_bytes,
+            stream_failed: false,
         })
     }
 
@@ -185,37 +201,38 @@ impl ReaderV5c {
             return Ok(None);
         }
 
-        // Get next buffer from triple-buffer reader
-        let prev_buf = self.cur_buf.take();
-        let aligned_buf = self.reader.next(prev_buf).await;
-
-        // Calculate number of valid blocks based on bytes_remaining
-        let blocks_in_buffer = 16;
-        let buffer_size = aligned_buf.len() as u64;
-        let valid_bytes = self.bytes_remaining.min(buffer_size);
-        let valid_blocks = (valid_bytes / BLOCK_SIZE as u64) as usize;
-
-        let num_blocks = valid_blocks.min(blocks_in_buffer);
-
-        // Update bytes_remaining
-        let bytes_consumed = (num_blocks as u64)
-            .checked_mul(BLOCK_SIZE as u64)
-            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "bytes consumed overflow"))?;
-        self.bytes_remaining = self
-            .bytes_remaining
-            .checked_sub(bytes_consumed)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::InvalidData,
-                    "bytes_consumed exceeds bytes_remaining",
-                )
-            })?;
-
-        // Store buffer and return reference
-        self.cur_buf = Some(aligned_buf);
+        let num_blocks = self.advance_buffer().await?;
         let buf_ref = self.cur_buf.as_ref().unwrap().as_ref();
 
         Ok(Some((buf_ref, num_blocks)))
+    }
+
+    /// Takes the next published buffer from the I/O thread, stores it in
+    /// `cur_buf`, and returns how many whole blocks it holds.
+    ///
+    /// Must only be called while `bytes_remaining > 0`.
+    async fn advance_buffer(&mut self) -> Result<usize> {
+        if self.stream_failed {
+            return Err(stream_failed_error());
+        }
+
+        let prev_buf = self.cur_buf.take();
+        let aligned_buf = self.reader.next(prev_buf).await;
+        let buf_len = aligned_buf.len();
+        // Keep the buffer even on error so it continues to circulate.
+        self.cur_buf = Some(aligned_buf);
+
+        let num_blocks = match whole_blocks_in_buffer(buf_len, self.bytes_remaining) {
+            Ok(n) => n,
+            Err(e) => {
+                self.stream_failed = true;
+                return Err(e);
+            }
+        };
+        // Cannot underflow: `whole_blocks_in_buffer` never returns more
+        // blocks than `bytes_remaining` covers.
+        self.bytes_remaining -= (num_blocks * BLOCK_SIZE) as u64;
+        Ok(num_blocks)
     }
 
     /// Read up to 4 MiB of blocks into the provided buffer
@@ -243,38 +260,12 @@ impl ReaderV5c {
             ));
         }
 
-        // Get next buffer from triple-buffer reader
-        let prev_buf = self.cur_buf.take();
-        let aligned_buf = self.reader.next(prev_buf).await;
-
-        // Calculate number of valid blocks based on bytes_remaining
-        let blocks_in_buffer = 16;
-        let buffer_size = aligned_buf.len() as u64;
-        let valid_bytes = self.bytes_remaining.min(buffer_size);
-        let valid_blocks = (valid_bytes / BLOCK_SIZE as u64) as usize;
-
-        let num_blocks = valid_blocks.min(blocks_in_buffer);
+        let num_blocks = self.advance_buffer().await?;
 
         // Copy data into provided buffer
+        let aligned_buf = self.cur_buf.as_ref().unwrap();
         let copy_len = aligned_buf.len().min(buffer.len());
         buffer[..copy_len].copy_from_slice(&aligned_buf[..copy_len]);
-
-        // Return AlignedBuffer back to triple buffer
-        self.cur_buf = Some(aligned_buf);
-
-        // Update bytes_remaining
-        let bytes_consumed = (num_blocks as u64)
-            .checked_mul(BLOCK_SIZE as u64)
-            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "bytes consumed overflow"))?;
-        self.bytes_remaining = self
-            .bytes_remaining
-            .checked_sub(bytes_consumed)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::InvalidData,
-                    "bytes_consumed exceeds bytes_remaining",
-                )
-            })?;
 
         Ok(num_blocks)
     }
@@ -299,6 +290,49 @@ impl Drop for ReaderV5c {
             let _ = jh.join();
         }
     }
+}
+
+fn stream_failed_error() -> Error {
+    Error::new(
+        ErrorKind::InvalidData,
+        "v5c gate stream is no longer block-aligned after an earlier error",
+    )
+}
+
+/// Number of whole blocks the consumer may take from a published buffer of
+/// `buf_len` bytes when `bytes_remaining` bytes of the gate region are left.
+///
+/// The consumer always resumes at the start of the next buffer, so a buffer
+/// that is not the last one must contain only whole blocks. Any leftover bytes
+/// would otherwise be skipped silently and every later block would be read at
+/// the wrong offset; this returns an error instead.
+fn whole_blocks_in_buffer(buf_len: usize, bytes_remaining: u64) -> Result<usize> {
+    let valid_bytes = bytes_remaining.min(buf_len as u64);
+    if valid_bytes == 0 {
+        return Err(Error::new(
+            ErrorKind::UnexpectedEof,
+            format!("I/O thread published an empty buffer with {bytes_remaining} gate bytes left"),
+        ));
+    }
+    if !valid_bytes.is_multiple_of(BLOCK_SIZE as u64) {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "I/O buffer of {buf_len} bytes is not a whole number of {BLOCK_SIZE}-byte blocks \
+                 ({bytes_remaining} gate bytes left)"
+            ),
+        ));
+    }
+    let num_blocks = (valid_bytes / BLOCK_SIZE as u64) as usize;
+    if num_blocks > BLOCKS_PER_DISK_BUFFER {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "I/O buffer of {buf_len} bytes holds more than {BLOCKS_PER_DISK_BUFFER} blocks"
+            ),
+        ));
+    }
+    Ok(num_blocks)
 }
 
 /// Decode outputs from 4-byte little-endian u32 entries
@@ -417,6 +451,80 @@ fn stop_requested(stop: &AsyncReceiver<()>) -> bool {
     !matches!(stop.try_recv(), Ok(None))
 }
 
+/// Positional reads into an [`AlignedBuffer`] window.
+///
+/// Implemented by [`monoio::fs::File`]; tests use a source that returns short
+/// reads to exercise [`fill_buffer_at`].
+trait ReadAt {
+    async fn read_at(
+        &self,
+        buf: SliceMut<AlignedBuffer<u8>>,
+        pos: u64,
+    ) -> BufResult<usize, SliceMut<AlignedBuffer<u8>>>;
+}
+
+impl ReadAt for monoio::fs::File {
+    async fn read_at(
+        &self,
+        buf: SliceMut<AlignedBuffer<u8>>,
+        pos: u64,
+    ) -> BufResult<usize, SliceMut<AlignedBuffer<u8>>> {
+        monoio::fs::File::read_at(self, buf, pos).await
+    }
+}
+
+/// Reads from `src` starting at `off` until `buf` is full or `end` is reached,
+/// and returns the number of bytes read (also stored as `buf`'s length).
+///
+/// A single positional read may return fewer bytes than requested. Publishing
+/// such a buffer as is would split a block across two buffers, and the reader
+/// only takes whole blocks from each buffer, so all following blocks would be
+/// misaligned. Filling the buffer completely keeps every published buffer a
+/// whole number of blocks, except the last one, which ends at `end`.
+///
+/// Hitting end of file before `end` is reported as [`ErrorKind::UnexpectedEof`].
+async fn fill_buffer_at<R: ReadAt>(
+    src: &R,
+    mut buf: AlignedBuffer<u8>,
+    off: u64,
+    end: u64,
+) -> (Result<usize>, AlignedBuffer<u8>) {
+    let cap = buf.capacity();
+    let mut filled = 0usize;
+    buf.set_len(0);
+    while filled < cap {
+        let pos = off + filled as u64;
+        if pos >= end {
+            break;
+        }
+        let want = (end - pos).min((cap - filled) as u64) as usize;
+        let (res, slice) = src.read_at(buf.slice_mut(filled..filled + want), pos).await;
+        buf = slice.into_inner();
+        match res {
+            Ok(0) => {
+                buf.set_len(filled);
+                let err = Error::new(
+                    ErrorKind::UnexpectedEof,
+                    format!("EOF at offset {pos}, expected data up to {end}"),
+                );
+                return (Err(err), buf);
+            }
+            Ok(n) => {
+                filled += n;
+                // The read already records this, but the next `slice_mut`
+                // relies on it, so do not depend on the source for it.
+                buf.set_len(filled);
+            }
+            Err(e) => {
+                buf.set_len(filled);
+                return (Err(e), buf);
+            }
+        }
+    }
+    buf.set_len(filled);
+    (Ok(filled), buf)
+}
+
 /// I/O thread for triple-buffered reading (reused from v5b pattern)
 fn io_thread_run(
     path: PathBuf,
@@ -464,13 +572,9 @@ fn io_thread_run(
                     if stop_requested(&stop_rx) {
                         return Ok(());
                     }
-                    let (res, b) = file.read_at(buf, off).await;
+                    let (res, b) = fill_buffer_at(&file, buf, off, aligned_end).await;
                     buf = b;
-                    let n = res?;
-                    if n == 0 {
-                        return Err(Error::new(ErrorKind::UnexpectedEof, "EOF in O_DIRECT"));
-                    }
-                    off += n as u64;
+                    off += res? as u64;
                     if let Some(next) = publish_until_stop(writer, buf, &mut stop_rx).await {
                         buf = next;
                     } else {
@@ -484,12 +588,10 @@ fn io_thread_run(
                     let mut opts = monoio::fs::OpenOptions::new();
                     opts.read(true);
                     let tail = opts.open(&path).await?;
-                    let (res, b) = tail.read_at(buf, aligned_end).await;
+                    let tail_end = aligned_end + tail_len as u64;
+                    let (res, b) = fill_buffer_at(&tail, buf, aligned_end, tail_end).await;
                     buf = b;
-                    let n = res?;
-                    if n == 0 {
-                        return Err(Error::new(ErrorKind::UnexpectedEof, "EOF tail"));
-                    }
+                    res?;
                     let _ = publish_until_stop(writer, buf, &mut stop_rx).await;
                 }
                 Ok(())
@@ -505,13 +607,9 @@ fn io_thread_run(
                     if stop_requested(&stop_rx) {
                         return Ok(());
                     }
-                    let (res, b) = file.read_at(buf, off).await;
+                    let (res, b) = fill_buffer_at(&file, buf, off, end).await;
                     buf = b;
-                    let n = res?;
-                    if n == 0 {
-                        return Err(Error::new(ErrorKind::UnexpectedEof, "EOF fallback"));
-                    }
-                    off += n as u64;
+                    off += res? as u64;
                     if let Some(next) = publish_until_stop(writer, buf, &mut stop_rx).await {
                         buf = next;
                     } else {
@@ -525,5 +623,134 @@ fn io_thread_run(
 
 #[cfg(test)]
 mod tests {
-    // TODO: Add integration tests with writer once both are complete
+    use std::cell::Cell;
+
+    use super::*;
+
+    /// In-memory source whose reads return at most `max_read` bytes, a size
+    /// that is deliberately not a multiple of the block size.
+    struct ShortReads {
+        data: Vec<u8>,
+        max_read: usize,
+        calls: Cell<usize>,
+    }
+
+    impl ReadAt for ShortReads {
+        async fn read_at(
+            &self,
+            mut buf: SliceMut<AlignedBuffer<u8>>,
+            pos: u64,
+        ) -> BufResult<usize, SliceMut<AlignedBuffer<u8>>> {
+            self.calls.set(self.calls.get() + 1);
+            let start = (pos as usize).min(self.data.len());
+            let n = (self.data.len() - start)
+                .min(self.max_read)
+                .min(buf.bytes_total());
+            // SAFETY: `write_ptr` points to `bytes_total() >= n` writable bytes
+            // that do not overlap `self.data`; `set_init` records exactly the
+            // bytes just written.
+            unsafe {
+                std::ptr::copy_nonoverlapping(self.data[start..].as_ptr(), buf.write_ptr(), n);
+                buf.set_init(n);
+            }
+            (Ok(n), buf)
+        }
+    }
+
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    fn new_buf() -> AlignedBuffer<u8> {
+        AlignedBuffer::with_alignment(BUFFER_SIZE, BUFFER_ALIGN)
+    }
+
+    #[monoio::test]
+    async fn fill_buffer_at_stitches_short_reads() {
+        // Two and a half buffers of data, read 100 KiB + 3 bytes at a time.
+        let total = 2 * BUFFER_SIZE + 8 * BLOCK_SIZE;
+        let src = ShortReads {
+            data: pattern(total),
+            max_read: 100 * 1024 + 3,
+            calls: Cell::new(0),
+        };
+
+        let mut off = 0u64;
+        let mut buf = new_buf();
+        let mut lens = Vec::new();
+        while off < total as u64 {
+            let (res, b) = fill_buffer_at(&src, buf, off, total as u64).await;
+            buf = b;
+            let n = res.expect("fill succeeds");
+            assert_eq!(buf.len(), n);
+            assert_eq!(&buf[..n], &src.data[off as usize..off as usize + n]);
+            // Every buffer is block-aligned and accepted by the consumer check.
+            let blocks = whole_blocks_in_buffer(n, total as u64 - off).expect("aligned buffer");
+            assert_eq!(blocks * BLOCK_SIZE, n);
+            lens.push(n);
+            off += n as u64;
+        }
+
+        assert_eq!(lens, vec![BUFFER_SIZE, BUFFER_SIZE, 8 * BLOCK_SIZE]);
+        assert!(src.calls.get() > lens.len(), "reads were actually short");
+    }
+
+    #[monoio::test]
+    async fn fill_buffer_at_stops_at_region_end() {
+        let src = ShortReads {
+            data: pattern(BUFFER_SIZE),
+            max_read: usize::MAX,
+            calls: Cell::new(0),
+        };
+        // The region ends before the data does; bytes past `end` are not read.
+        let end = 3 * BLOCK_SIZE as u64;
+        let (res, buf) = fill_buffer_at(&src, new_buf(), 0, end).await;
+        assert_eq!(res.unwrap(), 3 * BLOCK_SIZE);
+        assert_eq!(buf.len(), 3 * BLOCK_SIZE);
+    }
+
+    #[monoio::test]
+    async fn fill_buffer_at_reports_early_eof() {
+        let src = ShortReads {
+            data: pattern(BLOCK_SIZE + 17),
+            max_read: 4096,
+            calls: Cell::new(0),
+        };
+        let (res, buf) = fill_buffer_at(&src, new_buf(), 0, 2 * BLOCK_SIZE as u64).await;
+        assert_eq!(res.unwrap_err().kind(), ErrorKind::UnexpectedEof);
+        assert_eq!(buf.len(), BLOCK_SIZE + 17);
+    }
+
+    #[test]
+    fn whole_blocks_in_buffer_accepts_aligned_buffers() {
+        let block = BLOCK_SIZE as u64;
+        // Full buffer in the middle of the stream.
+        assert_eq!(
+            whole_blocks_in_buffer(BUFFER_SIZE, 40 * block).unwrap(),
+            BLOCKS_PER_DISK_BUFFER
+        );
+        // Final, partially filled buffer.
+        assert_eq!(
+            whole_blocks_in_buffer(3 * BLOCK_SIZE, 3 * block).unwrap(),
+            3
+        );
+        // Buffer longer than what is left: only the remaining blocks count.
+        assert_eq!(whole_blocks_in_buffer(BUFFER_SIZE, 2 * block).unwrap(), 2);
+    }
+
+    #[test]
+    fn whole_blocks_in_buffer_rejects_partial_blocks() {
+        let block = BLOCK_SIZE as u64;
+        // A short read published before the end of the stream.
+        let err = whole_blocks_in_buffer(BLOCK_SIZE + 4096, 10 * block).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        let err = whole_blocks_in_buffer(BLOCK_SIZE - 1, 10 * block).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        // An empty buffer while data remains.
+        let err = whole_blocks_in_buffer(0, block).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+        // More blocks than one disk buffer can hold.
+        let err = whole_blocks_in_buffer(2 * BUFFER_SIZE, 64 * block).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+    }
 }
