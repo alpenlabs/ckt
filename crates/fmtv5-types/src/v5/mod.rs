@@ -94,6 +94,15 @@ impl CircuitStats {
 /// - Otherwise: uses portable scalar code
 ///
 /// The caller doesn't need to know which path is taken or manage any scratch space.
+///
+/// Only the first `num_gates` entries of each output slice are written.
+///
+/// # Panics
+///
+/// Panics if `block_bytes` is shorter than [`a::BLOCK_SIZE_BYTES`], if
+/// `num_gates` is greater than [`a::GATES_PER_BLOCK`], or if any output slice
+/// is shorter than [`a::GATES_PER_BLOCK`]. These checks are enforced in all
+/// build profiles because both decode paths rely on them for memory safety.
 #[inline]
 pub fn decode_block_v5a(
     block_bytes: &[u8],
@@ -104,6 +113,24 @@ pub fn decode_block_v5a(
     credits_out: &mut [u32],
     gate_types_out: &mut [bool],
 ) {
+    use a::{BLOCK_SIZE_BYTES, GATES_PER_BLOCK};
+
+    assert!(
+        block_bytes.len() >= BLOCK_SIZE_BYTES,
+        "decode_block_v5a: block_bytes has {} bytes, need at least {BLOCK_SIZE_BYTES}",
+        block_bytes.len(),
+    );
+    assert!(
+        num_gates <= GATES_PER_BLOCK,
+        "decode_block_v5a: num_gates is {num_gates}, at most {GATES_PER_BLOCK} allowed",
+    );
+    let block_bytes = &block_bytes[..BLOCK_SIZE_BYTES];
+    let in1_arr = block_output(in1_out, "in1_out");
+    let in2_arr = block_output(in2_out, "in2_out");
+    let out_arr = block_output(out_out, "out_out");
+    let credits_arr = block_output(credits_out, "credits_out");
+    let gate_types_arr = block_output(gate_types_out, "gate_types_out");
+
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx512f") {
@@ -131,15 +158,17 @@ pub fn decode_block_v5a(
                 .gate_types
                 .copy_from_slice(&block_bytes[TYPES_OFFSET..TYPES_OFFSET + 32]);
 
+            // SAFETY: AVX-512F support was detected at runtime above. The
+            // output lengths are also checked inside the AVX-512 decoder.
             unsafe {
                 avx512::decode_block_v5a_avx512(
                     &avx_block,
                     num_gates,
-                    in1_out,
-                    in2_out,
-                    out_out,
-                    credits_out,
-                    gate_types_out,
+                    in1_arr,
+                    in2_arr,
+                    out_arr,
+                    credits_arr,
+                    gate_types_arr,
                 );
             }
             return;
@@ -147,23 +176,6 @@ pub fn decode_block_v5a(
     }
 
     // Fallback to scalar on all platforms
-    use a::GATES_PER_BLOCK;
-
-    // Convert slices to fixed-size array references for scalar decoder
-    debug_assert!(in1_out.len() >= GATES_PER_BLOCK);
-    debug_assert!(in2_out.len() >= GATES_PER_BLOCK);
-    debug_assert!(out_out.len() >= GATES_PER_BLOCK);
-    debug_assert!(credits_out.len() >= GATES_PER_BLOCK);
-    debug_assert!(gate_types_out.len() >= GATES_PER_BLOCK);
-
-    // Safety: We've asserted the slices are at least GATES_PER_BLOCK elements
-    let in1_arr = unsafe { &mut *(in1_out.as_mut_ptr() as *mut [u64; GATES_PER_BLOCK]) };
-    let in2_arr = unsafe { &mut *(in2_out.as_mut_ptr() as *mut [u64; GATES_PER_BLOCK]) };
-    let out_arr = unsafe { &mut *(out_out.as_mut_ptr() as *mut [u64; GATES_PER_BLOCK]) };
-    let credits_arr = unsafe { &mut *(credits_out.as_mut_ptr() as *mut [u32; GATES_PER_BLOCK]) };
-    let gate_types_arr =
-        unsafe { &mut *(gate_types_out.as_mut_ptr() as *mut [bool; GATES_PER_BLOCK]) };
-
     scalar::decode_block_v5a_scalar(
         block_bytes,
         num_gates,
@@ -173,6 +185,19 @@ pub fn decode_block_v5a(
         credits_arr,
         gate_types_arr,
     );
+}
+
+/// Returns the first [`a::GATES_PER_BLOCK`] elements of `out` as an array
+/// reference, panicking with a descriptive message if `out` is too short.
+#[track_caller]
+fn block_output<'s, T>(out: &'s mut [T], name: &str) -> &'s mut [T; a::GATES_PER_BLOCK] {
+    let len = out.len();
+    out.first_chunk_mut().unwrap_or_else(|| {
+        panic!(
+            "decode_block_v5a: {name} has {len} elements, need at least {}",
+            a::GATES_PER_BLOCK
+        )
+    })
 }
 
 #[cfg(test)]
@@ -220,5 +245,140 @@ mod tests {
         let naive_size = 1000 * 28; // 28 bytes per gate naive encoding
         let expected_ratio = 15875.0 / naive_size as f64;
         assert!((stats.compression_ratio() - expected_ratio).abs() < 0.001);
+    }
+
+    // ---- decode_block_v5a bounds checks ----
+
+    use a::{BLOCK_SIZE_BYTES, GATES_PER_BLOCK};
+
+    /// Deterministic non-trivial block contents.
+    fn sample_block(len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| (i.wrapping_mul(131) ^ (i >> 5)) as u8)
+            .collect()
+    }
+
+    struct Decoded {
+        in1: Vec<u64>,
+        in2: Vec<u64>,
+        out: Vec<u64>,
+        credits: Vec<u32>,
+        types: Vec<bool>,
+    }
+
+    impl Decoded {
+        fn with_len(len: usize) -> Self {
+            Self {
+                in1: vec![0; len],
+                in2: vec![0; len],
+                out: vec![0; len],
+                credits: vec![0; len],
+                types: vec![false; len],
+            }
+        }
+
+        fn decode(&mut self, block: &[u8], num_gates: usize) {
+            decode_block_v5a(
+                block,
+                num_gates,
+                &mut self.in1,
+                &mut self.in2,
+                &mut self.out,
+                &mut self.credits,
+                &mut self.types,
+            );
+        }
+    }
+
+    #[test]
+    fn decode_block_v5a_matches_scalar_and_accepts_larger_buffers() {
+        let block = sample_block(BLOCK_SIZE_BYTES);
+
+        let mut in1 = [0u64; GATES_PER_BLOCK];
+        let mut in2 = [0u64; GATES_PER_BLOCK];
+        let mut out = [0u64; GATES_PER_BLOCK];
+        let mut credits = [0u32; GATES_PER_BLOCK];
+        let mut types = [false; GATES_PER_BLOCK];
+        scalar::decode_block_v5a_scalar(
+            &block,
+            GATES_PER_BLOCK,
+            &mut in1,
+            &mut in2,
+            &mut out,
+            &mut credits,
+            &mut types,
+        );
+
+        let mut exact = Decoded::with_len(GATES_PER_BLOCK);
+        exact.decode(&block, GATES_PER_BLOCK);
+
+        // Longer outputs and trailing bytes after the block are allowed.
+        let mut longer_block = block.clone();
+        longer_block.extend_from_slice(&[0xAB; 64]);
+        let mut larger = Decoded::with_len(GATES_PER_BLOCK + 40);
+        larger.decode(&longer_block, GATES_PER_BLOCK);
+
+        for d in [&exact, &larger] {
+            assert_eq!(&d.in1[..GATES_PER_BLOCK], &in1[..]);
+            assert_eq!(&d.in2[..GATES_PER_BLOCK], &in2[..]);
+            assert_eq!(&d.out[..GATES_PER_BLOCK], &out[..]);
+            assert_eq!(&d.credits[..GATES_PER_BLOCK], &credits[..]);
+            assert_eq!(&d.types[..GATES_PER_BLOCK], &types[..]);
+        }
+        assert!(larger.in1[GATES_PER_BLOCK..].iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn decode_block_v5a_partial_block_leaves_tail_untouched() {
+        let block = sample_block(BLOCK_SIZE_BYTES);
+        let mut d = Decoded::with_len(GATES_PER_BLOCK);
+        d.in1.fill(u64::MAX);
+        d.credits.fill(u32::MAX);
+        d.decode(&block, 13);
+        assert!(d.in1[13..].iter().all(|&v| v == u64::MAX));
+        assert!(d.credits[13..].iter().all(|&v| v == u32::MAX));
+    }
+
+    #[test]
+    #[should_panic(expected = "in1_out has 255 elements")]
+    fn decode_block_v5a_rejects_short_wire_output() {
+        let block = sample_block(BLOCK_SIZE_BYTES);
+        let mut d = Decoded::with_len(GATES_PER_BLOCK);
+        d.in1.truncate(GATES_PER_BLOCK - 1);
+        d.decode(&block, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "credits_out has 8 elements")]
+    fn decode_block_v5a_rejects_short_credits_output() {
+        let block = sample_block(BLOCK_SIZE_BYTES);
+        let mut d = Decoded::with_len(GATES_PER_BLOCK);
+        d.credits.truncate(8);
+        d.decode(&block, GATES_PER_BLOCK);
+    }
+
+    #[test]
+    #[should_panic(expected = "gate_types_out has 0 elements")]
+    fn decode_block_v5a_rejects_empty_gate_types_output() {
+        let block = sample_block(BLOCK_SIZE_BYTES);
+        let mut d = Decoded::with_len(GATES_PER_BLOCK);
+        d.types.clear();
+        d.decode(&block, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "block_bytes has 4063 bytes")]
+    fn decode_block_v5a_rejects_short_block() {
+        let block = sample_block(BLOCK_SIZE_BYTES - 1);
+        let mut d = Decoded::with_len(GATES_PER_BLOCK);
+        d.decode(&block, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "num_gates is 257")]
+    fn decode_block_v5a_rejects_too_many_gates() {
+        let block = sample_block(BLOCK_SIZE_BYTES);
+        let mut d = Decoded::with_len(2 * GATES_PER_BLOCK);
+        d.decode(&block, GATES_PER_BLOCK + 1);
     }
 }

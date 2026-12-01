@@ -8,6 +8,12 @@
 
 use std::arch::x86_64::*;
 
+use crate::v5::a::{CREDITS_SIZE, GATES_PER_BLOCK, IN_STREAM_SIZE};
+
+/// Zero bytes appended after each packed stream so that the 8-byte (34-bit
+/// fields) and 4-byte (24-bit fields) gathers never read past the source.
+const GATHER_PAD: usize = 8;
+
 #[derive(Debug)]
 pub struct BlockV5a {
     pub in1_packed: [u8; 1088],
@@ -35,36 +41,52 @@ impl BlockV5a {
 ///
 /// # Arguments
 /// - `blk`: Packed block data
-/// - `num_gates`: How many gates to decode (<= 256)
-/// - Output slices: Only the first `num_gates` entries are written
+/// - `num_gates`: How many gates to decode; values above 256 are clamped to 256
+/// - Output slices: Only the first `min(num_gates, 256)` entries are written
+///
+/// # Panics
+/// Panics if any output slice is shorter than `min(num_gates, 256)`.
 ///
 /// # Safety
-/// Requires AVX-512F CPU feature. Caller must ensure feature is available.
+/// The CPU must support AVX-512F; callers must check this at runtime (for
+/// example with `is_x86_feature_detected!("avx512f")`) before calling. All
+/// memory-safety preconditions on the arguments are checked by this function.
 #[target_feature(enable = "avx512f")]
 pub unsafe fn decode_block_v5a_avx512(
     blk: &BlockV5a,
     num_gates: usize,
-    in1_out: &mut [u64],         // len >= 256
-    in2_out: &mut [u64],         // len >= 256
-    out_out: &mut [u64],         // len >= 256
-    credits_out: &mut [u32],     // len >= 256
-    gate_types_out: &mut [bool], // len >= 256
+    in1_out: &mut [u64],
+    in2_out: &mut [u64],
+    out_out: &mut [u64],
+    credits_out: &mut [u32],
+    gate_types_out: &mut [bool],
 ) {
-    let n = num_gates.min(256);
+    let n = num_gates.min(GATES_PER_BLOCK);
+    assert!(
+        in1_out.len() >= n
+            && in2_out.len() >= n
+            && out_out.len() >= n
+            && credits_out.len() >= n
+            && gate_types_out.len() >= n,
+        "decode_block_v5a_avx512: output slices must hold at least {n} entries",
+    );
 
     // Pad each stream with 8 zero bytes so gathers that read 8/4 bytes can’t go OOB.
-    let mut in1_pad = [0u8; 1088 + 8];
-    in1_pad[..1088].copy_from_slice(&blk.in1_packed);
+    let mut in1_pad = [0u8; IN_STREAM_SIZE + GATHER_PAD];
+    in1_pad[..IN_STREAM_SIZE].copy_from_slice(&blk.in1_packed);
 
-    let mut in2_pad = [0u8; 1088 + 8];
-    in2_pad[..1088].copy_from_slice(&blk.in2_packed);
+    let mut in2_pad = [0u8; IN_STREAM_SIZE + GATHER_PAD];
+    in2_pad[..IN_STREAM_SIZE].copy_from_slice(&blk.in2_packed);
 
-    let mut out_pad = [0u8; 1088 + 8];
-    out_pad[..1088].copy_from_slice(&blk.out_packed);
+    let mut out_pad = [0u8; IN_STREAM_SIZE + GATHER_PAD];
+    out_pad[..IN_STREAM_SIZE].copy_from_slice(&blk.out_packed);
 
-    let mut credits_pad = [0u8; 768 + 8];
-    credits_pad[..768].copy_from_slice(&blk.credits_packed);
+    let mut credits_pad = [0u8; CREDITS_SIZE + GATHER_PAD];
+    credits_pad[..CREDITS_SIZE].copy_from_slice(&blk.credits_packed);
 
+    // SAFETY: this function is only entered with AVX-512F available (see the
+    // `# Safety` section). `n <= GATES_PER_BLOCK`, the sources are padded, and
+    // the output lengths were asserted above; the helpers re-check all three.
     unsafe {
         // Unpack 34->u64
         unpack_bits_34_to_u64_gather(&in1_pad, n, in1_out);
@@ -83,12 +105,35 @@ pub unsafe fn decode_block_v5a_avx512(
 
 // ========== Helpers ==========
 
-// Unpack consecutive 34-bit little-endian fields into u64s using AVX-512F gathers.
-// Processes 8 outputs per iteration (64-bit lanes).
+/// Unpack consecutive 34-bit little-endian fields into u64s using AVX-512F gathers.
+/// Processes 8 outputs per iteration (64-bit lanes).
+///
+/// Every iteration, including the final partial one, gathers 8 lanes, so
+/// fields are read for indices up to `n` rounded up to a multiple of 8. With
+/// `n <= 256` the last 8-byte read ends at byte 1091, inside the padded source.
+/// Full iterations store 8 lanes directly into `dst`, which therefore must hold
+/// at least `n` entries.
+///
+/// # Panics
+/// Panics if `n > 256`, if `src_padded` is shorter than
+/// `IN_STREAM_SIZE + GATHER_PAD` bytes, or if `dst` is shorter than `n`.
+///
+/// # Safety
+/// The CPU must support AVX-512F. The bounds above are checked at runtime.
 #[inline]
 #[target_feature(enable = "avx512f")]
 pub unsafe fn unpack_bits_34_to_u64_gather(src_padded: &[u8], n: usize, dst: &mut [u64]) {
-    debug_assert!(src_padded.len() >= 1088 + 8);
+    assert!(n <= GATES_PER_BLOCK, "n ({n}) exceeds {GATES_PER_BLOCK}");
+    assert!(
+        src_padded.len() >= IN_STREAM_SIZE + GATHER_PAD,
+        "padded 34-bit source too short: {} bytes",
+        src_padded.len(),
+    );
+    assert!(
+        dst.len() >= n,
+        "dst too short: {} entries, need {n}",
+        dst.len()
+    );
     let base = src_padded.as_ptr(); // padded with 8 trailing zeros
 
     let offs_bits = _mm512_setr_epi64(0, 34, 68, 102, 136, 170, 204, 238);
@@ -108,6 +153,7 @@ pub unsafe fn unpack_bits_34_to_u64_gather(src_padded: &[u8], n: usize, dst: &mu
         let shifted = _mm512_srlv_epi64(words, bit_shift);
         let vals = _mm512_and_si512(shifted, mask34);
 
+        // SAFETY: `g + 8 <= n <= dst.len()`, so all 8 lanes land inside `dst`.
         unsafe { _mm512_storeu_si512(dst[g..].as_mut_ptr() as *mut __m512i, vals) };
         g += 8;
     }
@@ -129,12 +175,35 @@ pub unsafe fn unpack_bits_34_to_u64_gather(src_padded: &[u8], n: usize, dst: &mu
     }
 }
 
-// Unpack consecutive 24-bit little-endian fields into u32s using AVX-512F gathers.
-// Processes 16 outputs per iteration (32-bit lanes).
+/// Unpack consecutive 24-bit little-endian fields into u32s using AVX-512F gathers.
+/// Processes 16 outputs per iteration (32-bit lanes).
+///
+/// Every iteration, including the final partial one, gathers 16 lanes, so
+/// fields are read for indices up to `n` rounded up to a multiple of 16. With
+/// `n <= 256` the last 4-byte read ends at byte 769, inside the padded source.
+/// Full iterations store 16 lanes directly into `dst`, which therefore must
+/// hold at least `n` entries.
+///
+/// # Panics
+/// Panics if `n > 256`, if `src_padded` is shorter than
+/// `CREDITS_SIZE + GATHER_PAD` bytes, or if `dst` is shorter than `n`.
+///
+/// # Safety
+/// The CPU must support AVX-512F. The bounds above are checked at runtime.
 #[inline]
 #[target_feature(enable = "avx512f")]
 pub unsafe fn unpack_bits_24_to_u32_gather(src_padded: &[u8], n: usize, dst: &mut [u32]) {
-    debug_assert!(src_padded.len() >= 768 + 8);
+    assert!(n <= GATES_PER_BLOCK, "n ({n}) exceeds {GATES_PER_BLOCK}");
+    assert!(
+        src_padded.len() >= CREDITS_SIZE + GATHER_PAD,
+        "padded 24-bit source too short: {} bytes",
+        src_padded.len(),
+    );
+    assert!(
+        dst.len() >= n,
+        "dst too short: {} entries, need {n}",
+        dst.len()
+    );
     let base = src_padded.as_ptr();
 
     let offs_bits = _mm512_setr_epi32(
@@ -156,6 +225,7 @@ pub unsafe fn unpack_bits_24_to_u32_gather(src_padded: &[u8], n: usize, dst: &mu
         let shifted = _mm512_srlv_epi32(dwords, bit_shift);
         let vals = _mm512_and_si512(shifted, mask24);
 
+        // SAFETY: `g + 16 <= n <= dst.len()`, so all 16 lanes land inside `dst`.
         unsafe { _mm512_storeu_si512(dst[g..].as_mut_ptr() as *mut __m512i, vals) };
         g += 16;
     }
@@ -317,6 +387,77 @@ mod tests {
     #[cfg(not(target_arch = "x86_64"))]
     fn avx512_available() -> bool {
         false
+    }
+
+    // ---- Bounds checks: undersized inputs must panic instead of writing out of bounds ----
+
+    #[test]
+    fn rejects_undersized_buffers() {
+        use std::panic::catch_unwind;
+
+        if !avx512_available() {
+            eprintln!("Skipping: AVX-512F not available");
+            return;
+        }
+
+        let src34 = vec![0u8; IN_STREAM_SIZE + GATHER_PAD];
+        let src24 = vec![0u8; CREDITS_SIZE + GATHER_PAD];
+
+        // Destination shorter than `n`: the full-width stores would overrun it.
+        assert!(
+            catch_unwind(|| {
+                let mut dst = [0u64; 12];
+                unsafe { unpack_bits_34_to_u64_gather(&src34, 16, &mut dst) };
+            })
+            .is_err()
+        );
+        assert!(
+            catch_unwind(|| {
+                let mut dst = [0u32; 20];
+                unsafe { unpack_bits_24_to_u32_gather(&src24, 32, &mut dst) };
+            })
+            .is_err()
+        );
+
+        // `n` above one block: the gathers would read past the padded source.
+        assert!(
+            catch_unwind(|| {
+                let mut dst = [0u64; 512];
+                unsafe { unpack_bits_34_to_u64_gather(&src34, 300, &mut dst) };
+            })
+            .is_err()
+        );
+
+        // Unpadded source.
+        assert!(
+            catch_unwind(|| {
+                let mut dst = [0u64; 256];
+                unsafe { unpack_bits_34_to_u64_gather(&src34[..IN_STREAM_SIZE], 256, &mut dst) };
+            })
+            .is_err()
+        );
+
+        // Full decode with one undersized output.
+        assert!(
+            catch_unwind(|| {
+                let blk = BlockV5a::new();
+                let (mut a, mut b, mut c) = ([0u64; 256], [0u64; 256], [0u64; 256]);
+                let mut credits = [0u32; 8];
+                let mut types = [false; 256];
+                unsafe {
+                    decode_block_v5a_avx512(
+                        &blk,
+                        256,
+                        &mut a,
+                        &mut b,
+                        &mut c,
+                        &mut credits,
+                        &mut types,
+                    )
+                };
+            })
+            .is_err()
+        );
     }
 
     // ---- Helper tests: unpack_bits_34_to_u64_gather and unpack_bits_24_to_u32_gather ----
