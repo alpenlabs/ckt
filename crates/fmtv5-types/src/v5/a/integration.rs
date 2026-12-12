@@ -69,12 +69,42 @@ async fn round_trip_small() {
 }
 
 #[monoio::test]
+async fn round_trip_wire_ids_above_34_bits() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("rt_wide.v5a");
+    let base = 1u64 << 34;
+
+    let outputs = vec![base, 30_325_167_409, MAX_WIRE_ID];
+    let gates: Vec<_> = (0..300u64)
+        .map(|i| GateV5a {
+            in1: base + i,
+            in2: MAX_WIRE_ID - i,
+            out: 30_325_167_409 + i * 1_000_003,
+            ..mk_gate(i)
+        })
+        .collect();
+    write_file(&path, 2, outputs.clone(), [0u8; 32], &gates).await;
+
+    let mut r = CircuitReaderV5a::open(&path).unwrap();
+    assert_eq!(r.outputs(), &outputs[..]);
+    let mut acc: Vec<GateV5a> = Vec::new();
+    while let Some(v) = r.next_block().await.unwrap() {
+        acc.extend(v);
+    }
+    assert_eq!(acc.len(), gates.len());
+    for (g0, g1) in gates.iter().zip(&acc) {
+        assert_eq!((g0.in1, g0.in2, g0.out), (g1.in1, g1.in2, g1.out));
+    }
+    assert!(verify_v5a_checksum(path).await.unwrap());
+}
+
+#[monoio::test]
 async fn round_trip_cross_triplebuffer_chunk_boundary() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("rt_big.v5a");
 
     // Enough blocks to exceed one 4 MiB triple-buffer chunk.
-    // blocks_needed = floor(4MiB / 4064) + 5 safety
+    // blocks_needed = floor(4MiB / 4640) + 5 safety
     const BUFFER_SIZE: usize = 4 * 1024 * 1024;
     let blocks_needed = BUFFER_SIZE / BLOCK_SIZE_BYTES + 5;
     let total_gates = (blocks_needed * GATES_PER_BLOCK) as u64;

@@ -374,12 +374,12 @@ total_size = header_padded + outputs_padded + blocks_size
 
 | Metric | v5a | v5b | v5c |
 |--------|-----|-----|-----|
-| Address size | 34-bit wire IDs | 32-bit addresses | 32-bit addresses |
+| Address size | 40-bit wire IDs | 32-bit addresses | 32-bit addresses |
 | Credits | 24-bit | None | None |
 | Organization | 256-gate SoA blocks | Level-based AoS | Flat AoS blocks |
 | Gate types | Bit-compact | Position | Bit-compact |
-| Bytes/gate | 15.875 | 12 + level overhead | 12.125 |
-| Block size | 4,064 bytes | Variable (by level) | 256 KiB |
+| Bytes/gate | 18.125 | 12 + level overhead | 12.125 |
+| Block size | 4,640 bytes | Variable (by level) | 256 KiB |
 | Alignment | Block-aligned | Section-aligned | 256 KiB aligned |
 | Zero-copy | No (bit unpacking) | Yes | Yes |
 | Use case | Intermediate | Parallel evaluation | Sequential/garbling |
@@ -627,7 +627,7 @@ impl WriterV5c {
 ## Migration Path
 
 ```
-v5a (34-bit wire IDs, credits)
+v5a (40-bit wire IDs, credits)
     ↓ [address resolution]
 v5c (32-bit addresses, flat)
     ↓ [compute levels]

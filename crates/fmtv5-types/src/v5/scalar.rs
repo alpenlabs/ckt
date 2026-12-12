@@ -1,6 +1,6 @@
 use crate::v5::a::{
-    BLOCK_SIZE_BYTES, CREDITS_OFFSET, CREDITS_SIZE, GATES_PER_BLOCK, IN_STREAM_SIZE, IN1_OFFSET,
-    IN2_OFFSET, OUT_OFFSET, TYPES_OFFSET,
+    BITS_WIRE, BLOCK_SIZE_BYTES, CREDITS_OFFSET, CREDITS_SIZE, GATES_PER_BLOCK, IN_STREAM_SIZE,
+    IN1_OFFSET, IN2_OFFSET, MAX_WIRE_ID, OUT_OFFSET, TYPES_OFFSET,
 };
 
 #[inline]
@@ -20,9 +20,9 @@ pub fn decode_block_v5a_scalar(
     let credits = &block_bytes[CREDITS_OFFSET..CREDITS_OFFSET + CREDITS_SIZE];
     let types = &block_bytes[TYPES_OFFSET..TYPES_OFFSET + 32];
 
-    unpack_bits_34_into_u64(in1, n, in1_out);
-    unpack_bits_34_into_u64(in2, n, in2_out);
-    unpack_bits_34_into_u64(out, n, out_out);
+    unpack_wire_ids(in1, n, in1_out);
+    unpack_wire_ids(in2, n, in2_out);
+    unpack_wire_ids(out, n, out_out);
     unpack_bits_24_into_u32(credits, n, credits_out);
 
     // gate types (bit-per-gate): false=XOR, true=AND
@@ -48,9 +48,9 @@ pub fn unpack_bits_24_into_u32(src: &[u8], n: usize, dst: &mut [u32; GATES_PER_B
 }
 
 #[inline]
-pub fn unpack_bits_34_into_u64(src: &[u8], n: usize, dst: &mut [u64; GATES_PER_BLOCK]) {
+pub fn unpack_wire_ids(src: &[u8], n: usize, dst: &mut [u64; GATES_PER_BLOCK]) {
     for (i, unpacked) in dst.iter_mut().enumerate().take(n) {
-        let bit = i * 34;
+        let bit = i * BITS_WIRE;
         let byte = bit >> 3;
         let shift = bit & 7;
         let mut buf = [0u8; 8];
@@ -58,6 +58,6 @@ pub fn unpack_bits_34_into_u64(src: &[u8], n: usize, dst: &mut [u64; GATES_PER_B
         let len = end - byte;
         buf[..len].copy_from_slice(&src[byte..end]);
         let v = u64::from_le_bytes(buf) >> shift;
-        *unpacked = v & 0x3_FFFF_FFFF;
+        *unpacked = v & MAX_WIRE_ID;
     }
 }

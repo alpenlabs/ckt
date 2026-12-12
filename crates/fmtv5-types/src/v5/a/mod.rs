@@ -1,7 +1,7 @@
 //! CKT Format v5a - Intermediate format with fixed-width encoding
 //!
 //! This module implements the v5a format specification with:
-//! - 34-bit wire IDs for handling large circuits (up to 17B wires)
+//! - 40-bit wire IDs for handling large circuits (up to 1.1T wires)
 //! - 24-bit credits for memory management
 //! - Structure-of-Arrays layout for optimal SIMD processing
 //! - 256 gates per block
@@ -16,14 +16,14 @@ pub mod writer;
 
 /// Block size constants for v5a
 pub const GATES_PER_BLOCK: usize = 256;
-pub const BLOCK_SIZE_BYTES: usize = TYPES_OFFSET + 32; // 4064
+pub const BLOCK_SIZE_BYTES: usize = TYPES_OFFSET + 32; // 4640
 
 // Per-gate bit widths for v5a
-const BITS_WIRE: usize = 34;
+pub const BITS_WIRE: usize = 40;
 const BITS_CREDITS: usize = 24;
 
 /// Maximum values for v5a format
-pub const MAX_WIRE_ID: u64 = (1 << 34) - 1; // 17,179,869,183
+pub const MAX_WIRE_ID: u64 = (1 << BITS_WIRE) - 1; // 1,099,511,627,775
 pub const MAX_CREDITS: u32 = (1 << 24) - 1; // 16,777,215
 
 /// Special credit values
@@ -33,24 +33,24 @@ pub const CREDITS_CONSTANT: u32 = MAX_CREDITS; // Wire is constant/primary input
 // v5a header constants (fixed by spec)
 pub const HEADER_SIZE_V5A: usize = 104;
 pub const MAGIC: [u8; 4] = *b"Zk2u";
-pub const VERSION: u8 = 0x06;
+pub const VERSION: u8 = 0x07;
 pub const FORMAT_TYPE_A: u8 = 0x00;
 
 // SoA block segment sizes (fixed by spec)
 pub const IN1_OFFSET: usize = 0;
-pub const IN2_OFFSET: usize = IN1_OFFSET + IN_STREAM_SIZE; // 1088
-pub const OUT_OFFSET: usize = IN2_OFFSET + IN_STREAM_SIZE; // 2176
-pub const CREDITS_OFFSET: usize = OUT_OFFSET + IN_STREAM_SIZE; // 3264
-pub const TYPES_OFFSET: usize = CREDITS_OFFSET + CREDITS_SIZE; // 4032
-pub const IN_STREAM_SIZE: usize = (GATES_PER_BLOCK * BITS_WIRE).div_ceil(8); // 1088
+pub const IN2_OFFSET: usize = IN1_OFFSET + IN_STREAM_SIZE; // 1280
+pub const OUT_OFFSET: usize = IN2_OFFSET + IN_STREAM_SIZE; // 2560
+pub const CREDITS_OFFSET: usize = OUT_OFFSET + IN_STREAM_SIZE; // 3840
+pub const TYPES_OFFSET: usize = CREDITS_OFFSET + CREDITS_SIZE; // 4608
+pub const IN_STREAM_SIZE: usize = (GATES_PER_BLOCK * BITS_WIRE).div_ceil(8); // 1280
 pub const CREDITS_SIZE: usize = (GATES_PER_BLOCK * BITS_CREDITS).div_ceil(8); // 768
 
 /// Gate record for v5a writer
 #[derive(Debug, Clone, Copy)]
 pub struct GateV5a {
-    pub in1: u64,            // 34-bit
-    pub in2: u64,            // 34-bit
-    pub out: u64,            // 34-bit
+    pub in1: u64,            // 40-bit
+    pub in2: u64,            // 40-bit
+    pub out: u64,            // 40-bit
     pub credits: u32,        // 24-bit
     pub gate_type: GateType, // false = XOR, true = AND
 }
@@ -128,18 +128,18 @@ mod tests {
 
     #[test]
     fn test_constants() {
-        assert_eq!(MAX_WIRE_ID, 0x3FFFFFFFF);
+        assert_eq!(MAX_WIRE_ID, 0xFF_FFFF_FFFF);
         assert_eq!(MAX_CREDITS, 0xFFFFFF);
-        assert_eq!(BLOCK_SIZE_BYTES, 4064);
+        assert_eq!(BLOCK_SIZE_BYTES, 4640);
         assert_eq!(GATES_PER_BLOCK, 256);
     }
 
     #[test]
     fn test_block_size_calculation() {
         // Verify the block size calculation matches spec
-        let in1_size = (256 * 34) / 8; // 1088 bytes
-        let in2_size = (256 * 34) / 8; // 1088 bytes
-        let out_size = (256 * 34) / 8; // 1088 bytes
+        let in1_size = (256 * 40) / 8; // 1280 bytes
+        let in2_size = (256 * 40) / 8; // 1280 bytes
+        let out_size = (256 * 40) / 8; // 1280 bytes
         let credits_size = (256 * 24) / 8; // 768 bytes
         let types_size = 256 / 8; // 32 bytes
 

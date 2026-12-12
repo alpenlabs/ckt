@@ -1,7 +1,7 @@
 //! CKT Format v5 - Fixed-width encoding with Structure-of-Arrays layout
 //!
 //! This module implements the v5 format specification with two variants:
-//! - v5a: Intermediate format with 34-bit wire IDs and 24-bit credits
+//! - v5a: Intermediate format with 40-bit wire IDs and 24-bit credits
 //! - v5c: Flat production format with 32-bit memory addresses (execution order)
 //!
 //! All formats use fixed-width encoding for optimal performance with
@@ -208,7 +208,7 @@ mod tests {
             and_gates: 400,
             primary_inputs: 100,
             num_outputs: 10,
-            bytes_written: 15875, // 1000 gates × 15.875 bytes/gate
+            bytes_written: 18125, // 1000 gates × 18.125 bytes/gate
             checksum: [0; 32],
         };
 
@@ -218,7 +218,93 @@ mod tests {
 
         // Test compression ratio
         let naive_size = 1000 * 28; // 28 bytes per gate naive encoding
-        let expected_ratio = 15875.0 / naive_size as f64;
+        let expected_ratio = 18125.0 / naive_size as f64;
         assert!((stats.compression_ratio() - expected_ratio).abs() < 0.001);
+    }
+
+    /// A splitmix64 step.
+    fn next_u64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    #[test]
+    fn test_decode_block_v5a_dispatch_matches_scalar() {
+        use a::{
+            BLOCK_SIZE_BYTES, CREDITS_OFFSET, GATES_PER_BLOCK, IN1_OFFSET, IN2_OFFSET, MAX_CREDITS,
+            MAX_WIRE_ID, OUT_OFFSET, TYPES_OFFSET,
+        };
+
+        const N: usize = GATES_PER_BLOCK;
+        let edge_ids = [0, 1, (1 << 34) - 1, 1 << 34, (1 << 34) + 1, MAX_WIRE_ID];
+        let mut state = 0x5EED_u64;
+
+        for round in 0..64 {
+            // Wire IDs are 5 bytes and credits 3 bytes each, little-endian.
+            let mut block = vec![0u8; BLOCK_SIZE_BYTES];
+            let mut ids = [[0u64; N]; 3];
+            for (stream, offset) in ids.iter_mut().zip([IN1_OFFSET, IN2_OFFSET, OUT_OFFSET]) {
+                for (i, id) in stream.iter_mut().enumerate() {
+                    *id = match next_u64(&mut state) % 4 {
+                        0 => edge_ids[next_u64(&mut state) as usize % edge_ids.len()],
+                        1 => (1 << 34) | (next_u64(&mut state) & MAX_WIRE_ID),
+                        _ => next_u64(&mut state) & MAX_WIRE_ID,
+                    };
+                    block[offset + i * 5..][..5].copy_from_slice(&id.to_le_bytes()[..5]);
+                }
+            }
+            let mut credits = [0u32; N];
+            for (i, c) in credits.iter_mut().enumerate() {
+                *c = next_u64(&mut state) as u32 & MAX_CREDITS;
+                block[CREDITS_OFFSET + i * 3..][..3].copy_from_slice(&c.to_le_bytes()[..3]);
+            }
+            for byte in &mut block[TYPES_OFFSET..TYPES_OFFSET + 32] {
+                *byte = next_u64(&mut state) as u8;
+            }
+
+            let n = if round == 0 {
+                N
+            } else {
+                1 + next_u64(&mut state) as usize % N
+            };
+
+            let (mut in1_d, mut in2_d, mut out_d) = ([0u64; N], [0u64; N], [0u64; N]);
+            let (mut credits_d, mut types_d) = ([0u32; N], [false; N]);
+            decode_block_v5a(
+                &block,
+                n,
+                &mut in1_d,
+                &mut in2_d,
+                &mut out_d,
+                &mut credits_d,
+                &mut types_d,
+            );
+
+            let (mut in1_s, mut in2_s, mut out_s) = ([0u64; N], [0u64; N], [0u64; N]);
+            let (mut credits_s, mut types_s) = ([0u32; N], [false; N]);
+            scalar::decode_block_v5a_scalar(
+                &block,
+                n,
+                &mut in1_s,
+                &mut in2_s,
+                &mut out_s,
+                &mut credits_s,
+                &mut types_s,
+            );
+
+            assert_eq!(in1_d[..n], in1_s[..n]);
+            assert_eq!(in2_d[..n], in2_s[..n]);
+            assert_eq!(out_d[..n], out_s[..n]);
+            assert_eq!(credits_d[..n], credits_s[..n]);
+            assert_eq!(types_d[..n], types_s[..n]);
+
+            assert_eq!(in1_s[..n], ids[0][..n]);
+            assert_eq!(in2_s[..n], ids[1][..n]);
+            assert_eq!(out_s[..n], ids[2][..n]);
+            assert_eq!(credits_s[..n], credits[..n]);
+        }
     }
 }

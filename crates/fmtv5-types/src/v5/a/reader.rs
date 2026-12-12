@@ -9,7 +9,8 @@ use monoio::{FusionDriver, select};
 
 use crate::GateType;
 use crate::v5::a::{
-    BLOCK_SIZE_BYTES, GATES_PER_BLOCK, GateV5a, HEADER_SIZE_V5A, HeaderV5a, parse_header,
+    BLOCK_SIZE_BYTES, GATES_PER_BLOCK, GateV5a, HEADER_SIZE_V5A, HeaderV5a, MAX_WIRE_ID,
+    parse_header,
 };
 use crate::v5::decode_block_v5a;
 use cynosure::site_d::triplebuffer::{
@@ -31,7 +32,7 @@ const BUFFER_SIZE: usize = 4 * 1024 * 1024;
 /// offset, and the length to all be multiples of this.
 const BUFFER_ALIGN: usize = 4096;
 
-// Outputs are 5-byte little-endian entries that must fit in 34 bits.
+// Outputs are 5-byte little-endian entries that must fit in BITS_WIRE bits.
 // We store them as u64 for convenience.
 fn decode_outputs_le40(bytes: &[u8]) -> Result<Vec<u64>> {
     if !bytes.len().is_multiple_of(5) {
@@ -47,7 +48,7 @@ fn decode_outputs_le40(bytes: &[u8]) -> Result<Vec<u64>> {
         let mut buf = [0u8; 8];
         buf[0..5].copy_from_slice(&bytes[base..base + 5]);
         let v = u64::from_le_bytes(buf);
-        if (v >> 34) != 0 {
+        if v > MAX_WIRE_ID {
             return Err(Error::new(
                 ErrorKind::InvalidData,
                 "output wire id has nonzero upper bits",

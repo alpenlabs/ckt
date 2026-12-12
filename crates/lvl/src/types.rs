@@ -1,55 +1,37 @@
 use std::cmp::Ordering;
-/// A compact 34-bit wire identifier stored in 5 bytes.
+/// A compact 40-bit wire identifier stored in 5 bytes.
 ///
 /// Wire IDs are used throughout the levelling algorithm to identify circuit wires.
-/// The 34-bit representation (2^34 = ~17 billion wires) is sufficient for large circuits
+/// The 40-bit representation (2^40 = ~1.1 trillion wires) matches the v5a wire ID width
 /// while saving memory compared to 64-bit IDs.
 ///
 /// # Bit Layout
-/// - Bytes 0-3: Lower 32 bits
-/// - Byte 4 (bits 0-1): Upper 2 bits (total 34 bits)
-/// - Byte 4 (bits 2-7): Unused (always zero)
+/// - Bytes 0-4: the 40-bit value, little-endian
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CompactWireId([u8; 5]);
 
 impl CompactWireId {
-    /// Creates a CompactWireId from a u64, masking to 34 bits.
+    /// Creates a CompactWireId from a u64, keeping the low 40 bits.
     ///
-    /// Values exceeding 34 bits (> 0x3_FFFF_FFFF) are truncated.
+    /// Values exceeding 40 bits (> 0xFF_FFFF_FFFF) are truncated.
     pub fn from_u64(value: u64) -> Self {
-        // Mask to ensure we only use 34 bits (0x3_FFFF_FFFF)
-        let masked_value = value & 0x3_FFFF_FFFF;
-
-        let bytes = [
-            (masked_value & 0xFF) as u8,
-            ((masked_value >> 8) & 0xFF) as u8,
-            ((masked_value >> 16) & 0xFF) as u8,
-            ((masked_value >> 24) & 0xFF) as u8,
-            ((masked_value >> 32) & 0x3) as u8, // Only 2 bits for the 5th byte
-        ];
-
-        Self(bytes)
+        let le = value.to_le_bytes();
+        Self([le[0], le[1], le[2], le[3], le[4]])
     }
 
     /// Converts the CompactWireId back to a u64.
     ///
-    /// The result is always in the range [0, 0x3_FFFF_FFFF] (34 bits).
+    /// The result is always in the range [0, 0xFF_FFFF_FFFF] (40 bits).
     pub fn to_u64(&self) -> u64 {
-        (self.0[0] as u64)
-            | ((self.0[1] as u64) << 8)
-            | ((self.0[2] as u64) << 16)
-            | ((self.0[3] as u64) << 24)
-            | (((self.0[4] as u64) & 0x3) << 32) // ensure only 2 bits contribute
+        let mut le = [0u8; 8];
+        le[..5].copy_from_slice(&self.0);
+        u64::from_le_bytes(le)
     }
 
     /// Returns a reference to the raw 5-byte representation.
     ///
     /// # Layout
-    /// - Bytes 0-3: Lower 32 bits of the wire ID
-    /// - Byte 4: Upper 2 bits (bits 0-1), with bits 2-7 always zero
-    ///
-    /// # Invariant
-    /// The 5th byte (index 4) is always in the range 0-3 (only lower 2 bits set).
+    /// - Bytes 0-4: the 40-bit wire ID, little-endian
     pub fn as_bytes(&self) -> &[u8; 5] {
         &self.0
     }
@@ -79,5 +61,26 @@ impl PartialOrd for CompactWireId {
 impl std::fmt::Debug for CompactWireId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "WireId({})", self.to_u64())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compact_wire_id_round_trips_40_bits() {
+        for v in [0, 1, (1 << 34) - 1, 1 << 34, 30_325_167_409, (1 << 40) - 1] {
+            assert_eq!(CompactWireId::from_u64(v).to_u64(), v);
+        }
+        assert_eq!(CompactWireId::from_u64(1 << 40).to_u64(), 0);
+    }
+
+    #[test]
+    fn test_compact_wire_id_orders_by_value() {
+        let ids = [0, 255, 1 << 32, 1 << 34, (1 << 34) + 1, (1 << 40) - 1];
+        for w in ids.windows(2) {
+            assert!(CompactWireId::from_u64(w[0]) < CompactWireId::from_u64(w[1]));
+        }
     }
 }

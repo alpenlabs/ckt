@@ -18,7 +18,7 @@ use crate::v5::a::{
     IN2_OFFSET, MAGIC, OUT_OFFSET, TYPES_OFFSET, VERSION,
 };
 
-use super::{BLOCK_SIZE_BYTES, GATES_PER_BLOCK, GateV5a, MAX_CREDITS, MAX_WIRE_ID};
+use super::{BITS_WIRE, BLOCK_SIZE_BYTES, GATES_PER_BLOCK, GateV5a, MAX_CREDITS, MAX_WIRE_ID};
 
 // Default I/O aggregation buffer size (tunable).
 const DEFAULT_IO_BUFFER_CAP: usize = 8 * 1024 * 1024; // 8 MiB
@@ -82,7 +82,7 @@ impl BlockBuilder {
         if gate.in1 > MAX_WIRE_ID || gate.in2 > MAX_WIRE_ID || gate.out > MAX_WIRE_ID {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
-                "wire ID exceeds 34-bit limit",
+                "wire ID exceeds 40-bit limit",
             ));
         }
         if gate.credits > MAX_CREDITS {
@@ -102,7 +102,7 @@ impl BlockBuilder {
         Ok(())
     }
 
-    /// Encode current gates into the provided block buffer (must be 4064 bytes).
+    /// Encode current gates into the provided block buffer (must be 4640 bytes).
     /// Padding for unused gates is zero-filled.
     pub fn encode_into(&self, block: &mut [u8]) {
         debug_assert_eq!(block.len(), BLOCK_SIZE_BYTES);
@@ -110,15 +110,15 @@ impl BlockBuilder {
         block.fill(0);
 
         // Pack streams
-        pack_34_bits(
+        pack_wire_ids(
             &self.in1[..self.len],
             &mut block[IN1_OFFSET..IN1_OFFSET + IN_STREAM_SIZE],
         );
-        pack_34_bits(
+        pack_wire_ids(
             &self.in2[..self.len],
             &mut block[IN2_OFFSET..IN2_OFFSET + IN_STREAM_SIZE],
         );
-        pack_34_bits(
+        pack_wire_ids(
             &self.out[..self.len],
             &mut block[OUT_OFFSET..OUT_OFFSET + IN_STREAM_SIZE],
         );
@@ -178,8 +178,8 @@ impl CircuitWriterV5a {
         outputs: Vec<u64>,
         memo: [u8; 32],
     ) -> Result<Self> {
-        // Validate outputs and encode to bytes (5 bytes per output, lower 34 bits)
-        let outputs_bytes = encode_outputs_le34(&outputs)?;
+        // Validate outputs and encode to bytes (5 bytes per output)
+        let outputs_bytes = encode_outputs_le40(&outputs)?;
 
         // Open/truncate file (buffered; no O_DIRECT)
         let mut opts = OpenOptions::new();
@@ -274,7 +274,7 @@ impl CircuitWriterV5a {
         self.flush_io_buffer().await?;
 
         // Hash outputs (after blocks have been hashed)
-        let outputs_bytes = encode_outputs_le34(&self.outputs)?;
+        let outputs_bytes = encode_outputs_le40(&self.outputs)?;
         self.hasher.update(&outputs_bytes);
 
         // Hash header fields other than checksum in order
@@ -385,8 +385,8 @@ fn encode_header_v5a_le(
     h
 }
 
-/// Encode outputs to 5-byte little-endian entries (lower 34 bits used, upper 6 must be zero).
-fn encode_outputs_le34(outputs: &[u64]) -> Result<Vec<u8>> {
+/// Encode outputs to 5-byte little-endian entries.
+fn encode_outputs_le40(outputs: &[u64]) -> Result<Vec<u8>> {
     let capacity = outputs
         .len()
         .checked_mul(5)
@@ -396,23 +396,21 @@ fn encode_outputs_le34(outputs: &[u64]) -> Result<Vec<u8>> {
         if w > MAX_WIRE_ID {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
-                "output wire ID exceeds 34-bit limit",
+                "output wire ID exceeds 40-bit limit",
             ));
         }
         let v = w & MAX_WIRE_ID;
         let le = v.to_le_bytes();
-        buf.extend_from_slice(&le[..5]); // contains the lower 34 bits in LE order
+        buf.extend_from_slice(&le[..5]);
     }
     Ok(buf)
 }
 
-/// Pack 34-bit values tightly into output. Output must be large enough for values.len() × 34 bits.
-fn pack_34_bits(values: &[u64], output: &mut [u8]) {
-    // Expected length: ceil(values.len() * 34 / 8)
-    // We rely on caller to pass the correct 1088-sized slice for 256, or exact for partial usage.
+/// Pack wire IDs tightly into output. Output must be large enough for values.len() × BITS_WIRE bits.
+fn pack_wire_ids(values: &[u64], output: &mut [u8]) {
     let mut bit_offset = 0usize;
     for &raw in values {
-        let v = raw & MAX_WIRE_ID; // 34 bits
+        let v = raw & MAX_WIRE_ID;
         let byte_offset = bit_offset / 8;
         let bit_shift = bit_offset % 8;
 
@@ -436,7 +434,7 @@ fn pack_34_bits(values: &[u64], output: &mut [u8]) {
                 output[byte_offset + 5] |= sixth;
             }
         }
-        bit_offset += 34;
+        bit_offset += BITS_WIRE;
     }
 }
 
@@ -475,8 +473,8 @@ mod tests {
     use std::io::{Read, Seek, SeekFrom, Write};
     use tempfile::tempdir;
 
-    // Helper: extract 34-bit value starting at bit_offset from data slice.
-    fn extract_34_bits(data: &[u8], bit_offset: usize) -> u64 {
+    // Helper: extract a wire ID starting at bit_offset from data slice.
+    fn extract_wire_id(data: &[u8], bit_offset: usize) -> u64 {
         let byte_offset = bit_offset / 8;
         let bit_shift = bit_offset % 8;
         let mut bytes = [0u8; 8];
@@ -502,14 +500,14 @@ mod tests {
     }
 
     #[test]
-    fn test_pack_34_bits_basic() {
-        let vals = vec![0, 1, 2, 3, MAX_WIRE_ID, 0x123456789 & MAX_WIRE_ID];
-        let need = (vals.len() * 34).div_ceil(8);
+    fn test_pack_wire_ids_basic() {
+        let vals = vec![0, 1, 2, 3, MAX_WIRE_ID, 0x123456789, 30_325_167_409];
+        let need = (vals.len() * BITS_WIRE).div_ceil(8);
         let mut out = vec![0u8; need];
-        pack_34_bits(&vals, &mut out);
+        pack_wire_ids(&vals, &mut out);
 
         for (i, &v) in vals.iter().enumerate() {
-            assert_eq!(extract_34_bits(&out, i * 34), v);
+            assert_eq!(extract_wire_id(&out, i * BITS_WIRE), v);
         }
     }
 
@@ -547,7 +545,10 @@ mod tests {
 
         // Verify first few in1 values
         for i in 0..10 {
-            let got = extract_34_bits(&block[IN1_OFFSET..IN1_OFFSET + IN_STREAM_SIZE], i * 34);
+            let got = extract_wire_id(
+                &block[IN1_OFFSET..IN1_OFFSET + IN_STREAM_SIZE],
+                i * BITS_WIRE,
+            );
             assert_eq!(got, 2 + i as u64);
         }
         // Verify types for first 16
