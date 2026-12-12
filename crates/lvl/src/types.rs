@@ -15,6 +15,7 @@ impl CompactWireId {
     ///
     /// Values exceeding 40 bits (> 0xFF_FFFF_FFFF) are truncated.
     pub fn from_u64(value: u64) -> Self {
+        debug_assert!(value <= 0xFF_FFFF_FFFF);
         let le = value.to_le_bytes();
         Self([le[0], le[1], le[2], le[3], le[4]])
     }
@@ -73,6 +74,7 @@ mod tests {
         for v in [0, 1, (1 << 34) - 1, 1 << 34, 30_325_167_409, (1 << 40) - 1] {
             assert_eq!(CompactWireId::from_u64(v).to_u64(), v);
         }
+        #[cfg(not(debug_assertions))]
         assert_eq!(CompactWireId::from_u64(1 << 40).to_u64(), 0);
     }
 
