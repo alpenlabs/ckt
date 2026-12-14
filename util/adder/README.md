@@ -144,8 +144,8 @@ To verify the adder works correctly, you can:
 
 2. **Read and validate the file**:
    ```bash
-   # Use CKT reader tools to verify format
-   cargo run -p ckt -- verify adder_4bit.ckt
+   # Run the roundtrip example to verify reading and checksum validation
+   cargo run -p adder --example roundtrip
    ```
 
 3. **Evaluate with test inputs**:

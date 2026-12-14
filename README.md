@@ -10,7 +10,6 @@ CKT provides:
 - **Efficient binary format** with zstd compression
 - **Streaming API** for processing huge circuits with minimal memory
 - **Generic Read/Write traits** for flexible I/O (files, memory, network)
-- **Full-featured CLI** for format conversion and analysis
 - **Bristol format compatibility** with bidirectional conversion
 
 ## Installation
@@ -24,32 +23,7 @@ Add to your `Cargo.toml`:
 ckt = "0.1.0"
 ```
 
-### CLI
-
-```bash
-cargo install --path cli
-```
-
 ## Quick Start
-
-### CLI Usage
-
-```bash
-# Convert Bristol to CKT format
-ckt convert circuit.bristol -o circuit.ckt
-
-# Verify and analyze circuits
-ckt verify circuit.ckt --detailed
-
-# Compare two circuits
-ckt compare circuit1.bristol circuit2.ckt
-
-# Extract CKT back to Bristol
-ckt extract circuit.ckt -o circuit.bristol
-
-# Get quick file information
-ckt info circuit.ckt
-```
 
 ### Library Usage
 
@@ -127,7 +101,7 @@ This allows usage with:
 
 ## Bristol Format Support
 
-The CLI seamlessly handles Bristol format files:
+Bristol format files use the following text layout:
 
 ```
 2 1 0 1 2 XOR
@@ -153,23 +127,19 @@ cargo test --workspace
 
 # Run library tests only
 cargo test --lib
-
-# Run CLI integration tests
-cargo test -p ckt-cli
 ```
 
 ### Project Structure
 
 ```
 ckt/
-├── src/
-│   └── lib.rs          # Core library implementation
-├── cli/
-│   ├── src/
-│   │   ├── main.rs     # CLI implementation
-│   │   └── stream.rs   # Streaming Bristol parser
-│   └── tests/
-│       └── integration_tests.rs
+├── crates/
+│   ├── fmtv5-types/    # v5a and v5c circuit format types, readers, and writers
+│   ├── gobble/         # Garbling and evaluation primitives
+│   ├── lvl/            # Circuit leveling and v5a -> v5c preallocation tool
+│   ├── runner-exec/    # Circuit execution helpers
+│   └── runner-types/   # Shared runner types
+├── util/               # Utility binaries (adder, bench, dupecheck, gobbletest)
 ├── Cargo.toml          # Workspace configuration
 └── README.md
 ```
