@@ -37,7 +37,7 @@ Tests the garbling of a circuit and outputs the garbler's output labels.
 
 **Example:**
 ```bash
-./gobbletest garble my_circuit.ckt
+./gobbletest garble my_circuit.v5c
 ```
 
 ### E2E Mode
@@ -64,17 +64,17 @@ Runs a complete end-to-end test that:
 
 Basic usage (saves garbled circuit to `gc.bin`):
 ```bash
-./gobbletest e2e my_circuit.ckt inputs.txt
+./gobbletest e2e my_circuit.v5c inputs.txt
 ```
 
 Custom garbled circuit location:
 ```bash
-./gobbletest e2e my_circuit.ckt inputs.txt /mnt/external/garbled.bin
+./gobbletest e2e my_circuit.v5c inputs.txt /mnt/external/garbled.bin
 ```
 
 Save to a specific directory:
 ```bash
-./gobbletest e2e my_circuit.ckt inputs.txt /tmp/my_garbled_circuit.bin
+./gobbletest e2e my_circuit.v5c inputs.txt /tmp/my_garbled_circuit.bin
 ```
 
 ## E2E Test Output
@@ -132,8 +132,8 @@ The binary will be located at `../../target/x86_64-apple-darwin/release/gobblete
 **Run tests:**
 ```bash
 # From project root
-./target/x86_64-apple-darwin/release/gobbletest garble my_circuit.ckt
-./target/x86_64-apple-darwin/release/gobbletest e2e my_circuit.ckt inputs.txt
+./target/x86_64-apple-darwin/release/gobbletest garble my_circuit.v5c
+./target/x86_64-apple-darwin/release/gobbletest e2e my_circuit.v5c inputs.txt
 ```
 
 Rosetta 2 will automatically emulate the x86_64 binary. Performance will be slower than native ARM execution, but this allows verification that the x86_64 implementation works correctly on Intel hardware.

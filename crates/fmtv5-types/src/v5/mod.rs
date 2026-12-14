@@ -45,6 +45,23 @@ impl FormatType {
     pub fn to_byte(self) -> u8 {
         self as u8
     }
+
+    /// Default file extension (without leading dot) for this format type
+    pub const fn file_extension(self) -> &'static str {
+        match self {
+            FormatType::TypeA => a::FILE_EXTENSION,
+            FormatType::TypeC => c::FILE_EXTENSION,
+        }
+    }
+
+    /// Parse format type from a file extension (with or without leading dot)
+    pub fn from_extension(ext: &str) -> Option<Self> {
+        match ext.trim_start_matches('.') {
+            a::FILE_EXTENSION => Some(FormatType::TypeA),
+            c::FILE_EXTENSION => Some(FormatType::TypeC),
+            _ => None,
+        }
+    }
 }
 
 /// Statistics about a written circuit
@@ -188,6 +205,20 @@ mod tests {
         assert_eq!(FormatType::from_byte(0x01), None); // v5b removed
         assert_eq!(FormatType::from_byte(0x02), Some(FormatType::TypeC));
         assert_eq!(FormatType::from_byte(0xFF), None);
+    }
+
+    #[test]
+    fn test_file_extensions() {
+        assert_eq!(a::FILE_EXTENSION, "v5a");
+        assert_eq!(c::FILE_EXTENSION, "v5c");
+        assert_eq!(FormatType::TypeA.file_extension(), "v5a");
+        assert_eq!(FormatType::TypeC.file_extension(), "v5c");
+
+        assert_eq!(FormatType::from_extension("v5a"), Some(FormatType::TypeA));
+        assert_eq!(FormatType::from_extension(".v5a"), Some(FormatType::TypeA));
+        assert_eq!(FormatType::from_extension("v5c"), Some(FormatType::TypeC));
+        assert_eq!(FormatType::from_extension(".v5c"), Some(FormatType::TypeC));
+        assert_eq!(FormatType::from_extension("ckt"), None);
     }
 
     #[test]

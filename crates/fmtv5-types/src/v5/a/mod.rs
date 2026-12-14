@@ -36,6 +36,9 @@ pub const MAGIC: [u8; 4] = *b"Zk2u";
 pub const VERSION: u8 = 0x06;
 pub const FORMAT_TYPE_A: u8 = 0x00;
 
+/// Default file extension for v5a circuit files
+pub const FILE_EXTENSION: &str = "v5a";
+
 // SoA block segment sizes (fixed by spec)
 pub const IN1_OFFSET: usize = 0;
 pub const IN2_OFFSET: usize = IN1_OFFSET + IN_STREAM_SIZE; // 1088

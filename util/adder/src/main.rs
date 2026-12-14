@@ -1,6 +1,7 @@
 //! CLI tool for generating n-bit adder circuits in v5a format.
 
 use adder::generate_adder;
+use ckt_fmtv5_types::v5::a::FILE_EXTENSION as V5A_EXT;
 use ckt_fmtv5_types::v5::a::writer::CircuitWriterV5a;
 use monoio::{FusionDriver, RuntimeBuilder};
 use std::path::PathBuf;
@@ -15,12 +16,12 @@ fn main() {
         eprintln!();
         eprintln!("Arguments:");
         eprintln!("  n_bits       Number of bits for each operand (1-1000000)");
-        eprintln!("  output_file  Output file path (default: adder_<n>bit.ckt)");
+        eprintln!("  output_file  Output file path (default: adder_<n>bit.{V5A_EXT})");
         eprintln!();
         eprintln!("Examples:");
         eprintln!("  {} 8              # Generate 8-bit adder", args[0]);
         eprintln!(
-            "  {} 32 adder.ckt   # Generate 32-bit adder to adder.ckt",
+            "  {} 32 adder.{V5A_EXT}   # Generate 32-bit adder to adder.{V5A_EXT}",
             args[0]
         );
         std::process::exit(1);
@@ -44,7 +45,7 @@ fn main() {
     let output_file = if args.len() >= 3 {
         PathBuf::from(&args[2])
     } else {
-        PathBuf::from(format!("adder_{}bit.ckt", n_bits))
+        PathBuf::from(format!("adder_{}bit.{V5A_EXT}", n_bits))
     };
 
     println!("Generating {}-bit adder circuit...", n_bits);
