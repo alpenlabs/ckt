@@ -145,6 +145,7 @@ dependencies = [
  "ahash",
  "ckt-fmtv5-types",
  "ckt-lvl",
+ "clap",
  "indicatif",
  "monoio",
 ]
@@ -508,6 +509,7 @@ name = "dupecheck"
 version = "0.1.0"
 dependencies = [
  "ckt-fmtv5-types",
+ "clap",
  "indicatif",
  "monoio",
 ]

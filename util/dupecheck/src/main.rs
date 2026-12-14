@@ -1,12 +1,28 @@
-//! asdas
+//! Check claimed wire credits against actual usage in a v5a circuit file
+
+use std::path::PathBuf;
 
 use ckt_fmtv5_types::v5::a::reader::CircuitReaderV5a;
+use clap::Parser;
 use indicatif::ProgressBar;
 // use roaring::{RoaringBitmap, RoaringTreemap};
 
+/// Verify claimed wire credits against actual wire usage for a v5a circuit file.
+#[derive(Parser, Debug)]
+#[command(name = "dupecheck", author, version, about, long_about = None)]
+struct Cli {
+    /// Input v5a circuit file path
+    #[arg(value_name = "INPUT")]
+    input: PathBuf,
+}
+
 #[monoio::main]
 async fn main() {
-    let mut reader = CircuitReaderV5a::open("/Users/user/g16.ckt").unwrap();
+    let cli = Cli::parse();
+    let mut reader = CircuitReaderV5a::open(&cli.input).unwrap_or_else(|e| {
+        eprintln!("Error opening {}: {e}", cli.input.display());
+        std::process::exit(1);
+    });
 
     const START: u64 = 0;
     const NUM: usize = 100000;
@@ -70,5 +86,21 @@ async fn main() {
             );
         }
         println!("\nTotal mismatches: {}/{}", mismatches.len(), NUM);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_input_path() {
+        let cli = Cli::try_parse_from(["dupecheck", "/tmp/circuit.v5a"]).unwrap();
+        assert_eq!(cli.input, PathBuf::from("/tmp/circuit.v5a"));
+    }
+
+    #[test]
+    fn cli_requires_input_path() {
+        assert!(Cli::try_parse_from(["dupecheck"]).is_err());
     }
 }
