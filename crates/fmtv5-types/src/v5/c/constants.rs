@@ -32,6 +32,9 @@ pub const VERSION: u8 = crate::v5::VERSION;
 /// Format type for v5c
 pub const FORMAT_TYPE: u8 = 0x02;
 
+/// Default file extension for v5c circuit files
+pub const FILE_EXTENSION: &str = "v5c";
+
 /// Secondary magic bytes: "nkas"
 pub const NKAS: [u8; 4] = [0x6E, 0x6B, 0x61, 0x73];
 

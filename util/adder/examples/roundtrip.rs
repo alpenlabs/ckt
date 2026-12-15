@@ -29,7 +29,7 @@ fn main() {
     println!();
 
     // Create temporary file path
-    let temp_file = PathBuf::from("/tmp/roundtrip_adder.ckt");
+    let temp_file = PathBuf::from("/tmp/roundtrip_adder.v5a");
 
     // Create monoio runtime for async operations
     let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()

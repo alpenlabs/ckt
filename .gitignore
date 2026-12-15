@@ -1,6 +1,8 @@
 /target
 Cargo.lock
 *.ckt
+*.v5a
+*.v5c
 *.bristol
 *.csv
 *.ptx

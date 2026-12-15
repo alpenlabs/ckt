@@ -58,7 +58,7 @@ cargo build --release -p adder
 cargo run --release -p adder -- 8
 
 # Generate a 32-bit adder with custom output path
-cargo run --release -p adder -- 32 my_adder.ckt
+cargo run --release -p adder -- 32 my_adder.v5a
 
 # Generate a 256-bit adder for large-scale testing
 cargo run --release -p adder -- 256
@@ -86,7 +86,7 @@ circuit.validate().unwrap();
 use ckt::v5::a::writer::CircuitWriterV5a;
 
 let mut writer = CircuitWriterV5a::new(
-    "adder_8bit.ckt",
+    "adder_8bit.v5a",
     circuit.primary_inputs,
     circuit.outputs.clone(),
 )
@@ -142,10 +142,10 @@ To verify the adder works correctly, you can:
    cargo run -p adder -- 4
    ```
 
-2. **Read and validate the file**:
+2. **Read and convert the generated `.v5a` file**:
    ```bash
-   # Use CKT reader tools to verify format
-   cargo run -p ckt -- verify adder_4bit.ckt
+   # Use ckt-lvl to read the v5a circuit and preallocate it into v5c format
+   cargo run -p ckt-lvl -- prealloc adder_4bit.v5a adder_4bit.v5c
    ```
 
 3. **Evaluate with test inputs**:
@@ -161,7 +161,7 @@ To verify the adder works correctly, you can:
 Generate circuits of various sizes to test reader implementations:
 ```bash
 for bits in 1 8 16 32 64 128 256; do
-    cargo run -p adder -- $bits adder_${bits}bit.ckt
+    cargo run -p adder -- $bits adder_${bits}bit.v5a
 done
 ```
 
