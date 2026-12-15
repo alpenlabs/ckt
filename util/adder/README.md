@@ -142,10 +142,10 @@ To verify the adder works correctly, you can:
    cargo run -p adder -- 4
    ```
 
-2. **Read and validate the file**:
+2. **Read and convert the generated `.v5a` file**:
    ```bash
-   # Use CKT reader tools to verify format
-   cargo run -p ckt -- verify adder_4bit.ckt
+   # Use ckt-lvl to read the v5a circuit and preallocate it into v5c format
+   cargo run -p ckt-lvl -- prealloc adder_4bit.v5a adder_4bit.v5c
    ```
 
 3. **Evaluate with test inputs**:
