@@ -142,9 +142,8 @@ To verify the adder works correctly, you can:
    cargo run -p adder -- 4
    ```
 
-2. **Read and validate the file**:
+2. **Run the standalone roundtrip example** (generates an 8-bit adder and reads it back with `CircuitReaderV5a`; call `verify_v5a_checksum` from `ckt_fmtv5_types::v5::a::reader` to verify the checksum of a generated file):
    ```bash
-   # Run the roundtrip example to verify reading and checksum validation
    cargo run -p adder --example roundtrip
    ```
 
