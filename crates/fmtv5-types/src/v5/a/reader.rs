@@ -31,8 +31,30 @@ const BUFFER_SIZE: usize = 4 * 1024 * 1024;
 /// offset, and the length to all be multiples of this.
 const BUFFER_ALIGN: usize = 4096;
 
-// Outputs are 5-byte little-endian entries that must fit in 34 bits.
-// We store them as u64 for convenience.
+// Check lengths before allocating the output table or starting the IO thread.
+fn region_lengths(header: &HeaderV5a, file_len: u64) -> Result<(usize, usize)> {
+    let overflow = || Error::new(ErrorKind::InvalidData, "v5a file size overflow");
+    let outputs = usize::try_from(header.num_outputs)
+        .ok()
+        .and_then(|n| n.checked_mul(5))
+        .ok_or_else(overflow)?;
+    let blocks = usize::try_from(header.total_gates().div_ceil(GATES_PER_BLOCK as u64))
+        .ok()
+        .and_then(|n| n.checked_mul(BLOCK_SIZE_BYTES))
+        .ok_or_else(overflow)?;
+    let expected = HEADER_SIZE_V5A
+        .checked_add(outputs)
+        .and_then(|n| n.checked_add(blocks))
+        .ok_or_else(overflow)?;
+    if file_len != expected as u64 {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "incorrect v5a file length",
+        ));
+    }
+    Ok((outputs, blocks))
+}
+
 fn decode_outputs_le40(bytes: &[u8]) -> Result<Vec<u64>> {
     if !bytes.len().is_multiple_of(5) {
         return Err(Error::new(
@@ -47,7 +69,7 @@ fn decode_outputs_le40(bytes: &[u8]) -> Result<Vec<u64>> {
         let mut buf = [0u8; 8];
         buf[0..5].copy_from_slice(&bytes[base..base + 5]);
         let v = u64::from_le_bytes(buf);
-        if (v >> 34) != 0 {
+        if v > super::MAX_WIRE_ID {
             return Err(Error::new(
                 ErrorKind::InvalidData,
                 "output wire id has nonzero upper bits",
@@ -117,22 +139,12 @@ impl CircuitReaderV5a {
         let header = parse_header(&hdr_bytes)?;
 
         // Outputs region
-        let outputs_bytes_len = (header.num_outputs as usize)
-            .checked_mul(5)
-            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "outputs length overflow"))?;
+        let (outputs_bytes_len, blocks_bytes) = region_lengths(&header, f.metadata()?.len())?;
         let mut outputs_bytes = vec![0u8; outputs_bytes_len];
         if outputs_bytes_len > 0 {
             f.read_exact(&mut outputs_bytes)?;
         }
         let outputs = decode_outputs_le40(&outputs_bytes)?;
-
-        // Stream boundaries for gate region (blocks area)
-        let total_gates = header.total_gates();
-        let blocks_total = total_gates.div_ceil(GATES_PER_BLOCK as u64);
-        let gate_region_bytes = (blocks_total as usize)
-            .checked_mul(BLOCK_SIZE_BYTES)
-            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "gate region bytes overflow"))?
-            as u64;
 
         // Triple buffer and IO thread
         let (mut writer, reader, writer_buf) =
@@ -140,7 +152,7 @@ impl CircuitReaderV5a {
 
         // Gate region file offsets
         let start_off = HEADER_SIZE_V5A as u64 + outputs_bytes_len as u64;
-        let end_off = start_off + gate_region_bytes;
+        let end_off = start_off + blocks_bytes as u64;
 
         // Aligned O_DIRECT region [aligned_start, aligned_end)
         let aligned_mask = (BUFFER_ALIGN as u64) - 1;
@@ -170,13 +182,13 @@ impl CircuitReaderV5a {
         Ok(Self {
             header,
             outputs,
-            gates_remaining: total_gates,
+            gates_remaining: header.total_gates(),
             reader,
             stop_tx: Some(stop_tx),
             io_jh: Some(jh),
             cur_buf: None,
             cur_pos: 0,
-            bytes_remaining: gate_region_bytes,
+            bytes_remaining: blocks_bytes as u64,
             prefix_skip,
             first_chunk: prefix_skip > 0,
             block_staging: [0u8; BLOCK_SIZE_BYTES],
@@ -503,21 +515,13 @@ pub async fn verify_v5a_checksum(path: impl AsRef<Path>) -> Result<bool> {
         .map_err(|_| Error::new(ErrorKind::InvalidData, "header size mismatch"))?;
     let hdr = parse_header(&header)?;
     let file_checksum = &header[40..72];
-    let outputs_len = (hdr.num_outputs as usize)
-        .checked_mul(5)
-        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "outputs length overflow"))?;
+    let (outputs_len, blocks_bytes) = region_lengths(&hdr, file.metadata().await?.len())?;
 
     let mut hasher = Hasher::new();
 
     // Checksum order: blocks || outputs || header
 
     // 1. Blocks region
-    let total_gates = hdr.total_gates();
-    let blocks_total = total_gates.div_ceil(GATES_PER_BLOCK as u64);
-    let blocks_bytes = (blocks_total as usize)
-        .checked_mul(BLOCK_SIZE_BYTES)
-        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "blocks bytes overflow"))?;
-
     if blocks_bytes > 0 {
         let start = (HEADER_SIZE_V5A + outputs_len) as u64;
         let chunk = 1 << 20;

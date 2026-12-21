@@ -209,7 +209,7 @@ Gates are generated in topological order, ensuring all inputs are defined before
 ### Validation
 
 The `AdderCircuit::validate()` method checks:
-- All wire IDs are within the valid range (< 2^34)
+- All wire IDs are within the valid range (< 2^36)
 - All credits are within the valid range (< 2^24)
 - Circuit structure is sound
 

@@ -8,11 +8,13 @@
 
 use std::arch::x86_64::*;
 
+use super::a::{BITS_WIRE, IN_STREAM_SIZE, MAX_WIRE_ID};
+
 #[derive(Debug)]
 pub struct BlockV5a {
-    pub in1_packed: [u8; 1088],
-    pub in2_packed: [u8; 1088],
-    pub out_packed: [u8; 1088],
+    pub in1_packed: [u8; IN_STREAM_SIZE],
+    pub in2_packed: [u8; IN_STREAM_SIZE],
+    pub out_packed: [u8; IN_STREAM_SIZE],
     pub credits_packed: [u8; 768],
     pub gate_types: [u8; 32],
 }
@@ -20,9 +22,9 @@ pub struct BlockV5a {
 impl BlockV5a {
     pub fn new() -> Self {
         Self {
-            in1_packed: [0u8; 1088],
-            in2_packed: [0u8; 1088],
-            out_packed: [0u8; 1088],
+            in1_packed: [0u8; IN_STREAM_SIZE],
+            in2_packed: [0u8; IN_STREAM_SIZE],
+            out_packed: [0u8; IN_STREAM_SIZE],
             credits_packed: [0u8; 768],
             gate_types: [0u8; 32],
         }
@@ -31,7 +33,7 @@ impl BlockV5a {
 
 /// Decode a v5a block using AVX-512 SIMD instructions
 ///
-/// Expands 34-bit little-endian fields to u64, and 24-bit little-endian to u32.
+/// Expands 36-bit little-endian fields to u64, and 24-bit little-endian to u32.
 ///
 /// # Arguments
 /// - `blk`: Packed block data
@@ -53,23 +55,23 @@ pub unsafe fn decode_block_v5a_avx512(
     let n = num_gates.min(256);
 
     // Pad each stream with 8 zero bytes so gathers that read 8/4 bytes can’t go OOB.
-    let mut in1_pad = [0u8; 1088 + 8];
-    in1_pad[..1088].copy_from_slice(&blk.in1_packed);
+    let mut in1_pad = [0u8; IN_STREAM_SIZE + 8];
+    in1_pad[..IN_STREAM_SIZE].copy_from_slice(&blk.in1_packed);
 
-    let mut in2_pad = [0u8; 1088 + 8];
-    in2_pad[..1088].copy_from_slice(&blk.in2_packed);
+    let mut in2_pad = [0u8; IN_STREAM_SIZE + 8];
+    in2_pad[..IN_STREAM_SIZE].copy_from_slice(&blk.in2_packed);
 
-    let mut out_pad = [0u8; 1088 + 8];
-    out_pad[..1088].copy_from_slice(&blk.out_packed);
+    let mut out_pad = [0u8; IN_STREAM_SIZE + 8];
+    out_pad[..IN_STREAM_SIZE].copy_from_slice(&blk.out_packed);
 
     let mut credits_pad = [0u8; 768 + 8];
     credits_pad[..768].copy_from_slice(&blk.credits_packed);
 
     unsafe {
-        // Unpack 34->u64
-        unpack_bits_34_to_u64_gather(&in1_pad, n, in1_out);
-        unpack_bits_34_to_u64_gather(&in2_pad, n, in2_out);
-        unpack_bits_34_to_u64_gather(&out_pad, n, out_out);
+        // Unpack 36->u64
+        unpack_bits_36_to_u64_gather(&in1_pad, n, in1_out);
+        unpack_bits_36_to_u64_gather(&in2_pad, n, in2_out);
+        unpack_bits_36_to_u64_gather(&out_pad, n, out_out);
         // Unpack 24->u32 (vectorized 32-bit lanes; uses gathers of dwords)
         unpack_bits_24_to_u32_gather(&credits_pad, n, credits_out);
     }
@@ -83,21 +85,21 @@ pub unsafe fn decode_block_v5a_avx512(
 
 // ========== Helpers ==========
 
-// Unpack consecutive 34-bit little-endian fields into u64s using AVX-512F gathers.
+// Unpack consecutive 36-bit little-endian fields into u64s using AVX-512F gathers.
 // Processes 8 outputs per iteration (64-bit lanes).
 #[inline]
 #[target_feature(enable = "avx512f")]
-pub unsafe fn unpack_bits_34_to_u64_gather(src_padded: &[u8], n: usize, dst: &mut [u64]) {
-    debug_assert!(src_padded.len() >= 1088 + 8);
+pub unsafe fn unpack_bits_36_to_u64_gather(src_padded: &[u8], n: usize, dst: &mut [u64]) {
+    debug_assert!(src_padded.len() >= IN_STREAM_SIZE + 8);
     let base = src_padded.as_ptr(); // padded with 8 trailing zeros
 
-    let offs_bits = _mm512_setr_epi64(0, 34, 68, 102, 136, 170, 204, 238);
-    let mask34 = _mm512_set1_epi64(0x0003_FFFF_FFFF);
+    let offs_bits = _mm512_setr_epi64(0, 36, 72, 108, 144, 180, 216, 252);
+    let mask36 = _mm512_set1_epi64(MAX_WIRE_ID as i64);
     let seven = _mm512_set1_epi64(7);
 
     let mut g = 0usize;
     while g + 8 <= n {
-        let base_bits = (g as u64) * 34;
+        let base_bits = (g * BITS_WIRE) as u64;
         let base_vec = _mm512_set1_epi64(base_bits as i64);
         let offs = _mm512_add_epi64(base_vec, offs_bits); // bit offsets
         let byte_idx = _mm512_srli_epi64(offs, 3); // /8
@@ -106,7 +108,7 @@ pub unsafe fn unpack_bits_34_to_u64_gather(src_padded: &[u8], n: usize, dst: &mu
         // SCALE=1 (byte addressing), base typed to *const i64 (element type)
         let words = unsafe { _mm512_i64gather_epi64::<1>(byte_idx, base as *const i64) };
         let shifted = _mm512_srlv_epi64(words, bit_shift);
-        let vals = _mm512_and_si512(shifted, mask34);
+        let vals = _mm512_and_si512(shifted, mask36);
 
         unsafe { _mm512_storeu_si512(dst[g..].as_mut_ptr() as *mut __m512i, vals) };
         g += 8;
@@ -114,14 +116,14 @@ pub unsafe fn unpack_bits_34_to_u64_gather(src_padded: &[u8], n: usize, dst: &mu
 
     if g < n {
         let rem = n - g;
-        let base_bits = (g as u64) * 34;
+        let base_bits = (g * BITS_WIRE) as u64;
         let base_vec = _mm512_set1_epi64(base_bits as i64);
         let offs = _mm512_add_epi64(base_vec, offs_bits);
         let byte_idx = _mm512_srli_epi64(offs, 3);
         let bit_shift = _mm512_and_si512(offs, seven);
         let words = unsafe { _mm512_i64gather_epi64::<1>(byte_idx, base as *const i64) };
         let shifted = _mm512_srlv_epi64(words, bit_shift);
-        let vals = _mm512_and_si512(shifted, _mm512_set1_epi64(0x0003_FFFF_FFFF));
+        let vals = _mm512_and_si512(shifted, mask36);
 
         let mut tmp = [0u64; 8];
         unsafe { _mm512_storeu_si512(tmp.as_mut_ptr() as *mut __m512i, vals) };
@@ -243,9 +245,9 @@ mod tests {
         (acc as u64) & mask
     }
 
-    fn ref_unpack_34_to_u64(src: &[u8], n: usize, out: &mut [u64]) {
+    fn ref_unpack_36_to_u64(src: &[u8], n: usize, out: &mut [u64]) {
         for i in 0..n {
-            out[i] = ref_extract_bits_le(src, i * 34, 34);
+            out[i] = ref_extract_bits_le(src, i * 36, 36);
         }
     }
     fn ref_unpack_24_to_u32(src: &[u8], n: usize, out: &mut [u32]) {
@@ -254,10 +256,10 @@ mod tests {
         }
     }
 
-    fn pack_stream_34(vals: &[u64]) -> [u8; 1088] {
-        let mut buf = [0u8; 1088];
+    fn pack_stream_36(vals: &[u64]) -> [u8; IN_STREAM_SIZE] {
+        let mut buf = [0u8; IN_STREAM_SIZE];
         for (i, &v) in vals.iter().enumerate() {
-            pack_bits_le(&mut buf, i * 34, 34, v & 0x0003_FFFF_FFFF);
+            pack_bits_le(&mut buf, i * 36, 36, v & MAX_WIRE_ID);
         }
         buf
     }
@@ -285,9 +287,9 @@ mod tests {
         credits: &[u32; 256],
         gate_types_bits: &[bool; 256],
     ) -> BlockV5a {
-        let in1_packed = pack_stream_34(in1);
-        let in2_packed = pack_stream_34(in2);
-        let out_packed = pack_stream_34(out_vals);
+        let in1_packed = pack_stream_36(in1);
+        let in2_packed = pack_stream_36(in2);
+        let out_packed = pack_stream_36(out_vals);
         let credits_packed = pack_stream_24(credits);
 
         let mut gate_types = [0u8; 32];
@@ -319,10 +321,10 @@ mod tests {
         false
     }
 
-    // ---- Helper tests: unpack_bits_34_to_u64_gather and unpack_bits_24_to_u32_gather ----
+    // ---- Helper tests: unpack_bits_36_to_u64_gather and unpack_bits_24_to_u32_gather ----
 
     #[test]
-    fn unpack_34_zeroes_and_max() {
+    fn unpack_36_zeroes_and_max() {
         if !avx512_available() {
             eprintln!("Skipping: AVX-512F not available");
             return;
@@ -330,20 +332,20 @@ mod tests {
         unsafe {
             // Zeroes
             let zeros = [0u64; 256];
-            let packed = pack_stream_34(&zeros);
+            let packed = pack_stream_36(&zeros);
             let padded = pad8_bytes(&packed);
 
             let mut out = [0u64; 256];
-            unpack_bits_34_to_u64_gather(&padded, 256, &mut out);
+            unpack_bits_36_to_u64_gather(&padded, 256, &mut out);
             assert!(out.iter().all(|&v| v == 0));
 
             // Max values
-            let max = [0x0003_FFFF_FFFFu64; 256];
-            let packed = pack_stream_34(&max);
+            let max = [MAX_WIRE_ID; 256];
+            let packed = pack_stream_36(&max);
             let padded = pad8_bytes(&packed);
             let mut out = [0u64; 256];
-            unpack_bits_34_to_u64_gather(&padded, 256, &mut out);
-            assert!(out.iter().all(|&v| v == 0x0003_FFFF_FFFF));
+            unpack_bits_36_to_u64_gather(&padded, 256, &mut out);
+            assert!(out.iter().all(|&v| v == MAX_WIRE_ID));
         }
     }
 
@@ -374,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn unpack_34_tails_various_n() {
+    fn unpack_36_tails_various_n() {
         if !avx512_available() {
             eprintln!("Skipping: AVX-512F not available");
             return;
@@ -385,16 +387,16 @@ mod tests {
             ];
             let mut vals = [0u64; 256];
             for i in 0..256 {
-                vals[i] = ((i as u64) * 0x1F_0003) & 0x0003_FFFF_FFFF;
+                vals[i] = ((i as u64) * 0x1F_0003) & MAX_WIRE_ID;
             }
-            let packed = pack_stream_34(&vals);
+            let packed = pack_stream_36(&vals);
             let padded = pad8_bytes(&packed);
 
             for &n in &ns {
                 let mut simd = [0u64; 256];
                 let mut refv = [0u64; 256];
-                unpack_bits_34_to_u64_gather(&padded, n, &mut simd);
-                ref_unpack_34_to_u64(&packed, n, &mut refv);
+                unpack_bits_36_to_u64_gather(&padded, n, &mut simd);
+                ref_unpack_36_to_u64(&packed, n, &mut refv);
                 assert_eq!(&simd[..n], &refv[..n], "mismatch at n={}", n);
             }
         }
@@ -428,7 +430,7 @@ mod tests {
     }
 
     #[test]
-    fn unpack_34_boundary_last_field_crosses_end() {
+    fn unpack_36_boundary_last_field_crosses_end() {
         if !avx512_available() {
             eprintln!("Skipping: AVX-512F not available");
             return;
@@ -436,14 +438,14 @@ mod tests {
         unsafe {
             let mut vals = [0u64; 256];
             vals.fill(0);
-            vals[255] = 0x0123_4567u64 & 0x0003_FFFF_FFFF;
-            let packed = pack_stream_34(&vals);
+            vals[255] = 0x0123_4567u64 & MAX_WIRE_ID;
+            let packed = pack_stream_36(&vals);
             let padded = pad8_bytes(&packed);
 
             let mut simd = [0u64; 256];
             let mut refv = [0u64; 256];
-            unpack_bits_34_to_u64_gather(&padded, 256, &mut simd);
-            ref_unpack_34_to_u64(&packed, 256, &mut refv);
+            unpack_bits_36_to_u64_gather(&padded, 256, &mut simd);
+            ref_unpack_36_to_u64(&packed, 256, &mut refv);
 
             assert_eq!(simd[255], 0x0123_4567);
             assert_eq!(simd, refv);
@@ -484,28 +486,28 @@ mod tests {
             for iter in 0..200 {
                 let n = (rng.next_u32() as usize % 257).min(256);
 
-                let mut v34 = [0u64; 256];
+                let mut v36 = [0u64; 256];
                 for i in 0..256 {
-                    v34[i] = rng.next_u64() & 0x0003_FFFF_FFFF;
+                    v36[i] = rng.next_u64() & MAX_WIRE_ID;
                 }
                 let mut v24 = [0u32; 256];
                 for i in 0..256 {
                     v24[i] = rng.next_u32() & 0x00FF_FFFF;
                 }
 
-                let p34 = pack_stream_34(&v34);
+                let p36 = pack_stream_36(&v36);
                 let p24 = pack_stream_24(&v24);
-                let p34_pad = pad8_bytes(&p34);
+                let p36_pad = pad8_bytes(&p36);
                 let p24_pad = pad8_bytes(&p24);
 
-                let mut simd34 = [0u64; 256];
-                let mut ref34 = [0u64; 256];
-                unpack_bits_34_to_u64_gather(&p34_pad, n, &mut simd34);
-                ref_unpack_34_to_u64(&p34, n, &mut ref34);
+                let mut simd36 = [0u64; 256];
+                let mut ref36 = [0u64; 256];
+                unpack_bits_36_to_u64_gather(&p36_pad, n, &mut simd36);
+                ref_unpack_36_to_u64(&p36, n, &mut ref36);
                 assert_eq!(
-                    &simd34[..n],
-                    &ref34[..n],
-                    "iter={}, n={}, 34-bit mismatch",
+                    &simd36[..n],
+                    &ref36[..n],
+                    "iter={}, n={}, 36-bit mismatch",
                     iter,
                     n
                 );
@@ -541,9 +543,9 @@ mod tests {
             let mut types = [false; 256];
 
             for i in 0..256 {
-                in1[i] = ((i as u64) * 7 + 2) & 0x0003_FFFF_FFFF;
-                in2[i] = ((i as u64) * 5 + 3) & 0x0003_FFFF_FFFF;
-                out_vals[i] = ((i as u64) * 11 + 1) & 0x0003_FFFF_FFFF;
+                in1[i] = ((i as u64) * 7 + 2) & MAX_WIRE_ID;
+                in2[i] = ((i as u64) * 5 + 3) & MAX_WIRE_ID;
+                out_vals[i] = ((i as u64) * 11 + 1) & MAX_WIRE_ID;
                 credits[i] = (((i as u32) * 3 + 1) % 1_000_000) & 0x00FF_FFFF;
                 types[i] = (i % 3) == 1;
             }
@@ -593,16 +595,16 @@ mod tests {
 
             for i in 0..256 {
                 in1[i] = if i % 2 == 0 {
-                    0x0003_FFFF_FFFF
+                    MAX_WIRE_ID
                 } else {
-                    (i as u64) & 0x0003_FFFF_FFFF
+                    (i as u64) & MAX_WIRE_ID
                 };
                 in2[i] = if i % 3 == 0 {
-                    ((i as u64) * 0x1_0001) & 0x0003_FFFF_FFFF
+                    ((i as u64) * 0x1_0001) & MAX_WIRE_ID
                 } else {
                     0
                 };
-                out_vals[i] = (0x3AA55AA5u64.wrapping_mul(i as u64)) & 0x0003_FFFF_FFFF;
+                out_vals[i] = (0x3AA55AA5u64.wrapping_mul(i as u64)) & MAX_WIRE_ID;
                 credits[i] = if i % 5 == 0 {
                     0x00FF_FFFF
                 } else {
@@ -657,9 +659,9 @@ mod tests {
                 let mut types = [false; 256];
 
                 for i in 0..256 {
-                    in1[i] = rng.next_u64() & 0x0003_FFFF_FFFF;
-                    in2[i] = rng.next_u64() & 0x0003_FFFF_FFFF;
-                    out_vals[i] = rng.next_u64() & 0x0003_FFFF_FFFF;
+                    in1[i] = rng.next_u64() & MAX_WIRE_ID;
+                    in2[i] = rng.next_u64() & MAX_WIRE_ID;
+                    out_vals[i] = rng.next_u64() & MAX_WIRE_ID;
                     credits[i] = rng.next_u32() & 0x00FF_FFFF;
                     types[i] = (rng.next_u32() & 1) != 0;
                 }
@@ -688,9 +690,9 @@ mod tests {
                 let mut ref_out = [0u64; 256];
                 let mut ref_cr = [0u32; 256];
 
-                ref_unpack_34_to_u64(&blk.in1_packed, n, &mut ref_in1);
-                ref_unpack_34_to_u64(&blk.in2_packed, n, &mut ref_in2);
-                ref_unpack_34_to_u64(&blk.out_packed, n, &mut ref_out);
+                ref_unpack_36_to_u64(&blk.in1_packed, n, &mut ref_in1);
+                ref_unpack_36_to_u64(&blk.in2_packed, n, &mut ref_in2);
+                ref_unpack_36_to_u64(&blk.out_packed, n, &mut ref_out);
                 ref_unpack_24_to_u32(&blk.credits_packed, n, &mut ref_cr);
 
                 assert_eq!(&out_in1[..n], &ref_in1[..n], "iter {}: in1 mismatch", iter);
@@ -748,33 +750,33 @@ mod tests {
 
         // Inputs
         let mut rng = Rng::new(0xBEEFFEED12345678);
-        let mut v34 = [0u64; 256];
+        let mut v36 = [0u64; 256];
         let mut v24 = [0u32; 256];
         for i in 0..256 {
-            v34[i] = rng.next_u64() & 0x0003_FFFF_FFFF;
+            v36[i] = rng.next_u64() & MAX_WIRE_ID;
             v24[i] = rng.next_u32() & 0x00FF_FFFF;
         }
-        let p34 = pack_stream_34(&v34);
+        let p36 = pack_stream_36(&v36);
         let p24 = pack_stream_24(&v24);
-        let p34_pad = pad8_bytes(&p34);
+        let p36_pad = pad8_bytes(&p36);
         let p24_pad = pad8_bytes(&p24);
 
         // Correctness check
-        let mut ref34 = [0u64; 256];
+        let mut ref36 = [0u64; 256];
         let mut ref24 = [0u32; 256];
-        ref_unpack_34_to_u64(&p34, n, &mut ref34);
+        ref_unpack_36_to_u64(&p36, n, &mut ref36);
         ref_unpack_24_to_u32(&p24, n, &mut ref24);
 
         if avx512_available() {
             unsafe {
-                let mut simd34 = [0u64; 256];
+                let mut simd36 = [0u64; 256];
                 let mut simd24 = [0u32; 256];
-                unpack_bits_34_to_u64_gather(&p34_pad, n, &mut simd34);
+                unpack_bits_36_to_u64_gather(&p36_pad, n, &mut simd36);
                 unpack_bits_24_to_u32_gather(&p24_pad, n, &mut simd24);
                 assert_eq!(
-                    &simd34[..n],
-                    &ref34[..n],
-                    "AVX512 34-bit mismatch before bench"
+                    &simd36[..n],
+                    &ref36[..n],
+                    "AVX512 36-bit mismatch before bench"
                 );
                 assert_eq!(
                     &simd24[..n],
@@ -784,13 +786,13 @@ mod tests {
             }
         }
 
-        // Scalar 34
+        // Scalar 36
         let target = Duration::from_millis(400);
-        let mut out34 = [0u64; 256];
-        let (iters_s34, dur_s34) = time_loop(
+        let mut out36 = [0u64; 256];
+        let (iters_s36, dur_s36) = time_loop(
             || {
-                ref_unpack_34_to_u64(black_box(&p34), n, &mut out34);
-                black_box(out34[0]); // keep live
+                ref_unpack_36_to_u64(black_box(&p36), n, &mut out36);
+                black_box(out36[0]); // keep live
             },
             target,
         );
@@ -806,15 +808,15 @@ mod tests {
         );
 
         println!(
-            "Scalar 34→u64: {} (n={}, iters={}, time={:?})",
+            "Scalar 36→u64: {} (n={}, iters={}, time={:?})",
             fmt_rate(
-                (iters_s34 as f64) * (n as f64),
-                dur_s34.as_secs_f64(),
-                34.0 / 8.0
+                (iters_s36 as f64) * (n as f64),
+                dur_s36.as_secs_f64(),
+                36.0 / 8.0
             ),
             n,
-            iters_s34,
-            dur_s34
+            iters_s36,
+            dur_s36
         );
         println!(
             "Scalar 24→u32: {} (n={}, iters={}, time={:?})",
@@ -831,12 +833,12 @@ mod tests {
         // AVX-512 (if available)
         if avx512_available() {
             unsafe {
-                // AVX 34
-                let mut out34v = [0u64; 256];
-                let (iters_v34, dur_v34) = time_loop(
+                // AVX 36
+                let mut out36v = [0u64; 256];
+                let (iters_v36, dur_v36) = time_loop(
                     || {
-                        unpack_bits_34_to_u64_gather(black_box(&p34_pad), n, &mut out34v);
-                        black_box(out34v[0]);
+                        unpack_bits_36_to_u64_gather(black_box(&p36_pad), n, &mut out36v);
+                        black_box(out36v[0]);
                     },
                     target,
                 );
@@ -852,15 +854,15 @@ mod tests {
                 );
 
                 println!(
-                    "AVX512 34→u64: {} (n={}, iters={}, time={:?})",
+                    "AVX512 36→u64: {} (n={}, iters={}, time={:?})",
                     fmt_rate(
-                        (iters_v34 as f64) * (n as f64),
-                        dur_v34.as_secs_f64(),
-                        34.0 / 8.0
+                        (iters_v36 as f64) * (n as f64),
+                        dur_v36.as_secs_f64(),
+                        36.0 / 8.0
                     ),
                     n,
-                    iters_v34,
-                    dur_v34
+                    iters_v36,
+                    dur_v36
                 );
                 println!(
                     "AVX512 24→u32: {} (n={}, iters={}, time={:?})",
@@ -892,9 +894,9 @@ mod tests {
         let mut credits = [0u32; 256];
         let mut types = [false; 256];
         for i in 0..256 {
-            in1[i] = rng.next_u64() & 0x0003_FFFF_FFFF;
-            in2[i] = rng.next_u64() & 0x0003_FFFF_FFFF;
-            out_vals[i] = rng.next_u64() & 0x0003_FFFF_FFFF;
+            in1[i] = rng.next_u64() & MAX_WIRE_ID;
+            in2[i] = rng.next_u64() & MAX_WIRE_ID;
+            out_vals[i] = rng.next_u64() & MAX_WIRE_ID;
             credits[i] = rng.next_u32() & 0x00FF_FFFF;
             types[i] = (rng.next_u32() & 1) != 0;
         }
@@ -917,9 +919,9 @@ mod tests {
             oc: &mut [u32],
             gt: &mut [bool],
         ) {
-            ref_unpack_34_to_u64(&blk.in1_packed, n, o1);
-            ref_unpack_34_to_u64(&blk.in2_packed, n, o2);
-            ref_unpack_34_to_u64(&blk.out_packed, n, oo);
+            ref_unpack_36_to_u64(&blk.in1_packed, n, o1);
+            ref_unpack_36_to_u64(&blk.in2_packed, n, o2);
+            ref_unpack_36_to_u64(&blk.out_packed, n, oo);
             ref_unpack_24_to_u32(&blk.credits_packed, n, oc);
             for i in 0..n {
                 let b = blk.gate_types[i >> 3];
@@ -970,8 +972,8 @@ mod tests {
             target,
         );
 
-        // Logical bytes per gate for full block (including gate_types): 4064 / 256 = 15.875
-        let bytes_per_gate_full = 15.875_f64;
+        // Logical bytes per gate for full block (including gate_types): 4256 / 256 = 16.625
+        let bytes_per_gate_full = 16.625_f64;
 
         println!(
             "Scalar full decode: {} (n={}, iters={}, time={:?})",
@@ -1039,9 +1041,9 @@ mod tests {
         let mut credits = [0u32; 256];
         let mut types = [false; 256];
         for i in 0..256 {
-            in1[i] = rng.next_u64() & 0x0003_FFFF_FFFF;
-            in2[i] = rng.next_u64() & 0x0003_FFFF_FFFF;
-            out_vals[i] = rng.next_u64() & 0x0003_FFFF_FFFF;
+            in1[i] = rng.next_u64() & MAX_WIRE_ID;
+            in2[i] = rng.next_u64() & MAX_WIRE_ID;
+            out_vals[i] = rng.next_u64() & MAX_WIRE_ID;
             credits[i] = rng.next_u32() & 0x00FF_FFFF;
             types[i] = (rng.next_u32() & 1) != 0;
         }
@@ -1057,9 +1059,9 @@ mod tests {
             oc: &mut [u32],
             gt: &mut [bool],
         ) {
-            ref_unpack_34_to_u64(&blk.in1_packed, n, o1);
-            ref_unpack_34_to_u64(&blk.in2_packed, n, o2);
-            ref_unpack_34_to_u64(&blk.out_packed, n, oo);
+            ref_unpack_36_to_u64(&blk.in1_packed, n, o1);
+            ref_unpack_36_to_u64(&blk.in2_packed, n, o2);
+            ref_unpack_36_to_u64(&blk.out_packed, n, oo);
             ref_unpack_24_to_u32(&blk.credits_packed, n, oc);
             for (i, gate_type) in gt.iter_mut().enumerate().take(n) {
                 let b = blk.gate_types[i >> 3];

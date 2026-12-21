@@ -3,7 +3,7 @@
 //! - Accepts gates individually or in batches.
 //! - Packs blocks (256 gates) with SoA layout and fixed-width fields.
 //! - Writes header placeholder + outputs, then blocks, then backpatches header with checksum.
-//! - Computes checksum in modified order: blocks || outputs || header[after checksum].
+//! - Computes checksum in modified order: blocks || outputs || header without checksum.
 //! - Uses monoio for async I/O.
 //! - Handles partial blocks safely: zero-padded, readers rely on header counts.
 
@@ -82,7 +82,7 @@ impl BlockBuilder {
         if gate.in1 > MAX_WIRE_ID || gate.in2 > MAX_WIRE_ID || gate.out > MAX_WIRE_ID {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
-                "wire ID exceeds 34-bit limit",
+                "wire ID exceeds 36-bit limit",
             ));
         }
         if gate.credits > MAX_CREDITS {
@@ -93,32 +93,32 @@ impl BlockBuilder {
         }
 
         let idx = self.len;
-        self.in1[idx] = gate.in1 & MAX_WIRE_ID;
-        self.in2[idx] = gate.in2 & MAX_WIRE_ID;
-        self.out[idx] = gate.out & MAX_WIRE_ID;
+        self.in1[idx] = gate.in1;
+        self.in2[idx] = gate.in2;
+        self.out[idx] = gate.out;
         self.credits[idx] = gate.credits & MAX_CREDITS;
         self.gate_types[idx] = gate.gate_type;
         self.len += 1;
         Ok(())
     }
 
-    /// Encode current gates into the provided block buffer (must be 4064 bytes).
+    /// Encode current gates into the provided block buffer (must be 4256 bytes).
     /// Padding for unused gates is zero-filled.
     pub fn encode_into(&self, block: &mut [u8]) {
-        debug_assert_eq!(block.len(), BLOCK_SIZE_BYTES);
+        assert_eq!(block.len(), BLOCK_SIZE_BYTES);
         // Zero the whole block
         block.fill(0);
 
         // Pack streams
-        pack_34_bits(
+        pack_36_bits(
             &self.in1[..self.len],
             &mut block[IN1_OFFSET..IN1_OFFSET + IN_STREAM_SIZE],
         );
-        pack_34_bits(
+        pack_36_bits(
             &self.in2[..self.len],
             &mut block[IN2_OFFSET..IN2_OFFSET + IN_STREAM_SIZE],
         );
-        pack_34_bits(
+        pack_36_bits(
             &self.out[..self.len],
             &mut block[OUT_OFFSET..OUT_OFFSET + IN_STREAM_SIZE],
         );
@@ -178,8 +178,15 @@ impl CircuitWriterV5a {
         outputs: Vec<u64>,
         memo: [u8; 32],
     ) -> Result<Self> {
-        // Validate outputs and encode to bytes (5 bytes per output, lower 34 bits)
-        let outputs_bytes = encode_outputs_le34(&outputs)?;
+        // IDs 0 and 1 are reserved, so the last primary ID is primary_inputs + 1.
+        if primary_inputs >= MAX_WIRE_ID {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "primary inputs exceed the v5a wire range",
+            ));
+        }
+        // Validate outputs and encode to bytes (5 bytes per output, lower 36 bits)
+        let outputs_bytes = encode_outputs_le36(&outputs)?;
 
         // Open/truncate file (buffered; no O_DIRECT)
         let mut opts = OpenOptions::new();
@@ -274,7 +281,7 @@ impl CircuitWriterV5a {
         self.flush_io_buffer().await?;
 
         // Hash outputs (after blocks have been hashed)
-        let outputs_bytes = encode_outputs_le34(&self.outputs)?;
+        let outputs_bytes = encode_outputs_le36(&self.outputs)?;
         self.hasher.update(&outputs_bytes);
 
         // Hash header fields other than checksum in order
@@ -385,8 +392,8 @@ fn encode_header_v5a_le(
     h
 }
 
-/// Encode outputs to 5-byte little-endian entries (lower 34 bits used, upper 6 must be zero).
-fn encode_outputs_le34(outputs: &[u64]) -> Result<Vec<u8>> {
+/// Encode outputs to 5-byte little-endian entries (lower 36 bits used, upper 4 must be zero).
+fn encode_outputs_le36(outputs: &[u64]) -> Result<Vec<u8>> {
     let capacity = outputs
         .len()
         .checked_mul(5)
@@ -396,47 +403,25 @@ fn encode_outputs_le34(outputs: &[u64]) -> Result<Vec<u8>> {
         if w > MAX_WIRE_ID {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
-                "output wire ID exceeds 34-bit limit",
+                "output wire ID exceeds 36-bit limit",
             ));
         }
-        let v = w & MAX_WIRE_ID;
-        let le = v.to_le_bytes();
-        buf.extend_from_slice(&le[..5]); // contains the lower 34 bits in LE order
+        let le = w.to_le_bytes();
+        buf.extend_from_slice(&le[..5]); // contains the lower 36 bits in LE order
     }
     Ok(buf)
 }
 
-/// Pack 34-bit values tightly into output. Output must be large enough for values.len() × 34 bits.
-fn pack_34_bits(values: &[u64], output: &mut [u8]) {
-    // Expected length: ceil(values.len() * 34 / 8)
-    // We rely on caller to pass the correct 1088-sized slice for 256, or exact for partial usage.
-    let mut bit_offset = 0usize;
-    for &raw in values {
-        let v = raw & MAX_WIRE_ID; // 34 bits
-        let byte_offset = bit_offset / 8;
-        let bit_shift = bit_offset % 8;
-
-        if bit_shift == 0 {
-            // aligned: 5 bytes
-            output[byte_offset] = v as u8;
-            output[byte_offset + 1] = (v >> 8) as u8;
-            output[byte_offset + 2] = (v >> 16) as u8;
-            output[byte_offset + 3] = (v >> 24) as u8;
-            output[byte_offset + 4] = (v >> 32) as u8;
-        } else {
-            // unaligned: up to 6 bytes spanned
-            let shifted = v << bit_shift;
-            output[byte_offset] |= shifted as u8;
-            output[byte_offset + 1] |= (shifted >> 8) as u8;
-            output[byte_offset + 2] |= (shifted >> 16) as u8;
-            output[byte_offset + 3] |= (shifted >> 24) as u8;
-            output[byte_offset + 4] |= (shifted >> 32) as u8;
-            let sixth = (shifted >> 40) as u8;
-            if sixth != 0 {
-                output[byte_offset + 5] |= sixth;
-            }
+/// Pack two validated 36-bit IDs per nine bytes, sharing the middle byte.
+fn pack_36_bits(values: &[u64], output: &mut [u8]) {
+    for (i, pair) in values.chunks(2).enumerate() {
+        let dst = &mut output[i * 9..];
+        dst[..5].copy_from_slice(&pair[0].to_le_bytes()[..5]);
+        if let Some(&second) = pair.get(1) {
+            let shifted = (second << 4).to_le_bytes();
+            dst[4] |= shifted[0];
+            dst[5..9].copy_from_slice(&shifted[1..5]);
         }
-        bit_offset += 34;
     }
 }
 
@@ -475,8 +460,8 @@ mod tests {
     use std::io::{Read, Seek, SeekFrom, Write};
     use tempfile::tempdir;
 
-    // Helper: extract 34-bit value starting at bit_offset from data slice.
-    fn extract_34_bits(data: &[u8], bit_offset: usize) -> u64 {
+    // Helper: extract 36-bit value starting at bit_offset from data slice.
+    fn extract_36_bits(data: &[u8], bit_offset: usize) -> u64 {
         let byte_offset = bit_offset / 8;
         let bit_shift = bit_offset % 8;
         let mut bytes = [0u8; 8];
@@ -502,14 +487,14 @@ mod tests {
     }
 
     #[test]
-    fn test_pack_34_bits_basic() {
+    fn test_pack_36_bits_basic() {
         let vals = vec![0, 1, 2, 3, MAX_WIRE_ID, 0x123456789 & MAX_WIRE_ID];
-        let need = (vals.len() * 34).div_ceil(8);
+        let need = (vals.len() * 36).div_ceil(8);
         let mut out = vec![0u8; need];
-        pack_34_bits(&vals, &mut out);
+        pack_36_bits(&vals, &mut out);
 
         for (i, &v) in vals.iter().enumerate() {
-            assert_eq!(extract_34_bits(&out, i * 34), v);
+            assert_eq!(extract_36_bits(&out, i * 36), v);
         }
     }
 
@@ -547,7 +532,7 @@ mod tests {
 
         // Verify first few in1 values
         for i in 0..10 {
-            let got = extract_34_bits(&block[IN1_OFFSET..IN1_OFFSET + IN_STREAM_SIZE], i * 34);
+            let got = extract_36_bits(&block[IN1_OFFSET..IN1_OFFSET + IN_STREAM_SIZE], i * 36);
             assert_eq!(got, 2 + i as u64);
         }
         // Verify types for first 16

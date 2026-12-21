@@ -1,7 +1,7 @@
 //! CKT Format v5 - Fixed-width encoding with Structure-of-Arrays layout
 //!
 //! This module implements the v5 format specification with two variants:
-//! - v5a: Intermediate format with 34-bit wire IDs and 24-bit credits
+//! - v5a: Intermediate format with 36-bit wire IDs and 24-bit credits
 //! - v5c: Flat production format with 32-bit memory addresses (execution order)
 //!
 //! All formats use fixed-width encoding for optimal performance with
@@ -93,7 +93,11 @@ impl CircuitStats {
 /// - On x86_64 with AVX-512F support: uses SIMD acceleration
 /// - Otherwise: uses portable scalar code
 ///
-/// The caller doesn't need to know which path is taken or manage any scratch space.
+/// Pass one complete packed block, including padding.
+///
+/// # Panics
+/// Panics if the block is not 4,256 bytes, if `num_gates` exceeds
+/// 256, or if any output buffer has fewer than 256 elements, even for a partial block.
 #[inline]
 pub fn decode_block_v5a(
     block_bytes: &[u8],
@@ -104,6 +108,20 @@ pub fn decode_block_v5a(
     credits_out: &mut [u32],
     gate_types_out: &mut [bool],
 ) {
+    fn output<T>(slice: &mut [T]) -> &mut [T; a::GATES_PER_BLOCK] {
+        slice
+            .first_chunk_mut()
+            .expect("v5a output buffers require at least 256 elements")
+    }
+
+    assert_eq!(block_bytes.len(), a::BLOCK_SIZE_BYTES);
+    assert!(num_gates <= a::GATES_PER_BLOCK);
+    let in1_out = output(in1_out);
+    let in2_out = output(in2_out);
+    let out_out = output(out_out);
+    let credits_out = output(credits_out);
+    let gate_types_out = output(gate_types_out);
+
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx512f") {
@@ -147,37 +165,34 @@ pub fn decode_block_v5a(
     }
 
     // Fallback to scalar on all platforms
-    use a::GATES_PER_BLOCK;
-
-    // Convert slices to fixed-size array references for scalar decoder
-    debug_assert!(in1_out.len() >= GATES_PER_BLOCK);
-    debug_assert!(in2_out.len() >= GATES_PER_BLOCK);
-    debug_assert!(out_out.len() >= GATES_PER_BLOCK);
-    debug_assert!(credits_out.len() >= GATES_PER_BLOCK);
-    debug_assert!(gate_types_out.len() >= GATES_PER_BLOCK);
-
-    // Safety: We've asserted the slices are at least GATES_PER_BLOCK elements
-    let in1_arr = unsafe { &mut *(in1_out.as_mut_ptr() as *mut [u64; GATES_PER_BLOCK]) };
-    let in2_arr = unsafe { &mut *(in2_out.as_mut_ptr() as *mut [u64; GATES_PER_BLOCK]) };
-    let out_arr = unsafe { &mut *(out_out.as_mut_ptr() as *mut [u64; GATES_PER_BLOCK]) };
-    let credits_arr = unsafe { &mut *(credits_out.as_mut_ptr() as *mut [u32; GATES_PER_BLOCK]) };
-    let gate_types_arr =
-        unsafe { &mut *(gate_types_out.as_mut_ptr() as *mut [bool; GATES_PER_BLOCK]) };
-
     scalar::decode_block_v5a_scalar(
         block_bytes,
         num_gates,
-        in1_arr,
-        in2_arr,
-        out_arr,
-        credits_arr,
-        gate_types_arr,
+        in1_out,
+        in2_out,
+        out_out,
+        credits_out,
+        gate_types_out,
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "v5a output buffers require at least 256 elements")]
+    fn partial_block_rejects_short_output_before_dispatch() {
+        decode_block_v5a(
+            &[0; a::BLOCK_SIZE_BYTES],
+            1,
+            &mut [0; a::GATES_PER_BLOCK],
+            &mut [0; a::GATES_PER_BLOCK],
+            &mut [0; a::GATES_PER_BLOCK],
+            &mut [0; a::GATES_PER_BLOCK],
+            &mut [false; 1],
+        );
+    }
 
     #[test]
     fn test_format_type() {
@@ -208,7 +223,7 @@ mod tests {
             and_gates: 400,
             primary_inputs: 100,
             num_outputs: 10,
-            bytes_written: 15875, // 1000 gates × 15.875 bytes/gate
+            bytes_written: 4 * a::BLOCK_SIZE_BYTES as u64, // four padded blocks
             checksum: [0; 32],
         };
 
@@ -218,7 +233,7 @@ mod tests {
 
         // Test compression ratio
         let naive_size = 1000 * 28; // 28 bytes per gate naive encoding
-        let expected_ratio = 15875.0 / naive_size as f64;
+        let expected_ratio = stats.bytes_written as f64 / naive_size as f64;
         assert!((stats.compression_ratio() - expected_ratio).abs() < 0.001);
     }
 }

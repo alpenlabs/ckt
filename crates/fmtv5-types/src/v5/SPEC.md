@@ -6,7 +6,7 @@ CKT Format v5 represents a revolutionary advancement in Boolean circuit storage,
 
 The format offers two variants optimized for different stages of the circuit pipeline:
 
-- **v5a**: Intermediate format with 34-bit wire IDs and 24-bit credits for wire garbage collection
+- **v5a**: Intermediate format with 36-bit wire IDs and 24-bit credits for wire garbage collection
 - **v5c**: Flat production format with 32-bit memory addresses (execution order) - see `c/SPEC.md` for details
 
 ## Key Innovations
@@ -54,13 +54,17 @@ This design allows writers to compute checksums in a single streaming pass witho
 ### Purpose
 v5a is an intermediate format that preserves wire IDs and credits for memory management. It bridges source formats and the production v5c format, maintaining the credits system for compile-time garbage collection.
 
+This layout uses version byte `0x07` for v5a. Earlier v5a files with 34-bit IDs
+must be regenerated. Readers reject the other layout by checking the version
+before decoding. The v5c version and address layout are unchanged.
+
 ### Header Structure (104 bytes)
 
 ```c
 struct HeaderV5a {
     // Identification (40 bytes)
     magic: [u8; 4],          // 4 bytes: "Zk2u" (0x5A6B3275)
-    version: u8,             // 1 byte: Always 0x06
+    version: u8,             // 1 byte: Always 0x07
     format_type: u8,         // 1 byte: Always 0x00 for v5a
     reserved: [u8; 2],       // 2 bytes: Reserved, must be 0x0000
     memo: [u8; 32],          // 32 bytes: Arbitrary memo data
@@ -79,11 +83,11 @@ struct HeaderV5a {
 ### Outputs Section
 
 ```c
-// Each output wire ID is stored as 5 bytes (40 bits, using lower 34)
+// Each output wire ID is stored as 5 bytes (40 bits, using lower 36)
 outputs: [[u8; 5]; num_outputs]
 ```
 
-Output wire IDs are padded to 5 bytes for alignment. The upper 6 bits of each 40-bit value must be zero.
+Output wire IDs are stored as five little-endian bytes. The upper 4 bits of each 40-bit value must be zero.
 
 ### Gate Block Structure
 
@@ -91,14 +95,14 @@ Gates are organized in blocks of 256 gates using Structure-of-Arrays layout:
 
 ```c
 struct BlockV5a {
-    // Input 1 stream: 256 × 34 bits = 8704 bits = 1088 bytes
-    in1_packed: [u8; 1088],
+    // Input 1 stream: 256 × 36 bits = 9216 bits = 1152 bytes
+    in1_packed: [u8; 1152],
 
-    // Input 2 stream: 256 × 34 bits = 8704 bits = 1088 bytes
-    in2_packed: [u8; 1088],
+    // Input 2 stream: 256 × 36 bits = 9216 bits = 1152 bytes
+    in2_packed: [u8; 1152],
 
-    // Output stream: 256 × 34 bits = 8704 bits = 1088 bytes
-    out_packed: [u8; 1088],
+    // Output stream: 256 × 36 bits = 9216 bits = 1152 bytes
+    out_packed: [u8; 1152],
 
     // Credits stream: 256 × 24 bits = 6144 bits = 768 bytes
     credits_packed: [u8; 768],
@@ -106,22 +110,21 @@ struct BlockV5a {
     // Gate types: 256 bits = 32 bytes (1 bit per gate: 0=XOR, 1=AND)
     gate_types: [u8; 32],
 }
-// Total: 4064 bytes per 256 gates = 15.875 bytes/gate
+// Total: 4256 bytes per 256 gates = 16.625 bytes/gate
 ```
 
 #### Bit Packing Details
 
-**34-bit values** are packed sequentially with no padding between them:
-- Gates 0-14: bits 0-509 (15 gates × 34 bits = 510 bits)
-- Gates 15-29: bits 510-1019 (15 gates × 34 bits = 510 bits)
-- And so on...
+Each pair of **36-bit values** occupies nine little-endian bytes. In the middle
+byte, bits 0–3 hold the upper four bits of the first ID and bits 4–7 hold the
+lower four bits of the second ID.
 
 To extract gate N's value (0-indexed):
 ```
-bit_offset = N * 34
+bit_offset = N * 36
 byte_offset = bit_offset / 8
 bit_shift = bit_offset % 8
-value = extract_34_bits(data[byte_offset:], bit_shift)
+value = extract_36_bits(data[byte_offset:], bit_shift)
 ```
 
 **24-bit credits** are packed similarly:
@@ -151,7 +154,7 @@ Wire IDs in v5a follow the standard convention:
 - Wires 2 to (2+primary_inputs-1): Primary inputs
 - Wires (2+primary_inputs) onward: Gate outputs
 
-Maximum supported wire ID: 2^34 - 1 = 17,179,869,183 (17 billion)
+Maximum supported wire ID: 2^36 - 1 = 68,719,476,735
 
 ### Credits Semantics
 
@@ -195,11 +198,11 @@ let file = OpenOptions::new()
 ## Performance Characteristics
 
 ### v5a Performance
-- **File size**: 15.875 bytes/gate (189GB for 12B gates)
+- **File size**: 16.625 bytes/gate (199.5 GB for 12B gates)
 - **Read speed**: 2GB/s with io_uring
 - **Parse time**: ~0 (direct memory access)
-- **AVX-512**: Process 15 gates per 512-bit operation
-- **Total time**: 95 seconds for 12B gates (I/O bound)
+- **AVX-512**: Unpack eight wire IDs per 512-bit gather
+- **Total time**: about 100 seconds for 12B gates (I/O bound)
 
 ### Compared to v4 (varint encoding)
 | Metric | v4 (varint) | v5 (fixed) | Improvement |
@@ -213,14 +216,15 @@ let file = OpenOptions::new()
 
 ### Header Validation
 1. Magic bytes must equal "Zk2u" (0x5A6B3275)
-2. Version must equal 0x06
+2. Version must equal 0x07 for v5a or 0x06 for v5c
 3. Format type must be 0x00 (v5a) or 0x02 (v5c)
 4. Reserved fields must be zero
 5. Gate counts must sum to valid total
 
 ### Block Validation
 1. Sum of all blocks' gates must equal header gate count (v5a)
-2. Unused bits in 34-bit values must be zero (v5a)
+2. Unused upper bits of each output ID must be zero (v5a)
+3. File length must match the output count, gate count and block size (v5a)
 
 ### Checksum Verification
 ```rust
@@ -249,10 +253,8 @@ assert_eq!(computed.as_bytes(), &header.checksum);
 - Unsupported version
 - Checksum mismatch
 - Truncated file
-
-### Recoverable Errors
-- Extra trailing data (warn and ignore)
-- Reserved bits set (warn and mask)
+- Extra trailing data in v5a
+- Reserved bits or nonzero unused output bits in v5a
 
 ## Security Considerations
 
@@ -283,7 +285,7 @@ Gate 3: AND(5, 6) -> 7, credits=0 (output)
 Output: wire 7
 ```
 
-**v5a encoding**: Single block with 4 gates + 252 padding = 4064 bytes
+**v5a encoding**: Single block with 4 gates + 252 padding = 4256 bytes
 
 ### Large Circuit (12 billion gates)
 
@@ -295,8 +297,8 @@ Outputs: 1,000
 
 **v5a encoding**:
 - 46,875,000 blocks of 256 gates
-- File size: 189 GB
-- Read time: 95 seconds at 2GB/s
+- File size: 199.5 GB
+- Read time: about 100 seconds at 2GB/s
 
 ## Reference Implementation
 
@@ -315,4 +317,4 @@ CKT v5 format achieves unprecedented performance through:
 - **io_uring integration**: Maximizes I/O throughput
 - **Zero-copy design**: Direct memory/pointer casting with no parsing
 
-The v5a format uses SoA with AVX-512 for CPU processing (15 gates per operation), while v5c uses flat AoS blocks optimized for sequential/garbling workloads. Both variants are specifically designed for billion-gate circuits.
+The v5a format uses SoA with AVX-512 for CPU processing (eight IDs per gather), while v5c uses flat AoS blocks optimized for sequential/garbling workloads. Both variants are specifically designed for billion-gate circuits.

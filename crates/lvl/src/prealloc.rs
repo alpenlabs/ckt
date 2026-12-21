@@ -130,3 +130,77 @@ fn lookup_wire<const IGNORE_CREDS: bool>(
     }
     Some(idx)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::prealloc;
+    use ckt_fmtv5_types::{
+        v5::{
+            a::{
+                reader::{verify_v5a_checksum, CircuitReaderV5a},
+                writer::CircuitWriterV5a,
+                GateV5a,
+            },
+            c::{verify_v5c_checksum, GateV5c, ReaderV5c},
+        },
+        GateType::{AND, XOR},
+    };
+
+    #[monoio::test]
+    async fn prealloc_keeps_wide_wires_distinct() {
+        let dir = std::env::temp_dir().join(format!("ckt-lvl-wide-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let input = dir.join("wide.v5a");
+        let output = dir.join("flat.v5c");
+        let memo = [0x5a; 32];
+        // Both wires must stay live despite sharing all 34 low bits.
+        // (a XOR b) XOR (a AND b) computes a OR b.
+        let low = 4;
+        let high = (1 << 34) + low;
+        let result = (1 << 35) + 5;
+        let mut writer = CircuitWriterV5a::new(&input, 2, vec![result], memo)
+            .await
+            .unwrap();
+        let gate = |in1, in2, out, credits, gate_type| GateV5a {
+            in1,
+            in2,
+            out,
+            credits,
+            gate_type,
+        };
+        writer
+            .write_gates(&[
+                gate(2, 3, low, 1, XOR),
+                gate(2, 3, high, 1, AND),
+                gate(low, high, result, 0, XOR),
+            ])
+            .await
+            .unwrap();
+        writer.finalize().await.unwrap();
+        assert!(verify_v5a_checksum(&input).await.unwrap());
+        assert_eq!(CircuitReaderV5a::open(&input).unwrap().outputs(), &[result]);
+
+        prealloc(input.to_str().unwrap(), output.to_str().unwrap()).await;
+
+        assert!(verify_v5c_checksum(&output).await.unwrap());
+        let mut reader = ReaderV5c::open(output).unwrap();
+        let header = reader.header();
+        assert_eq!(header.memo, memo);
+        assert_eq!(header.primary_inputs, 2);
+        assert_eq!((header.xor_gates, header.and_gates), (2, 1));
+        assert_eq!(header.scratch_space, 6);
+        assert_eq!(reader.outputs(), &[4]);
+        let chunk = reader.next_blocks_chunk().await.unwrap().unwrap();
+        let block = chunk.blocks_iter().next().unwrap();
+        assert_eq!(block.gates[0], GateV5c::new(2, 3, 4));
+        assert_eq!(block.gates[1], GateV5c::new(2, 3, 5));
+        // The final gate reuses the first slot after both operands' last use.
+        assert_eq!(block.gates[2], GateV5c::new(4, 5, 4));
+        assert_eq!(
+            [block.gate_type(0), block.gate_type(1), block.gate_type(2)],
+            [XOR, AND, XOR]
+        );
+        drop(reader);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
