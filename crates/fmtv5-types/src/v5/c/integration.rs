@@ -9,7 +9,7 @@ use crate::v5::c::*;
 
 #[monoio::test]
 async fn test_round_trip_small_circuit() {
-    let path = "/tmp/test_v5c_round_trip_small.ckt";
+    let path = "/tmp/test_v5c_round_trip_small.v5c";
     let memo = [1u8; 32];
 
     // Write a small circuit (4 gates)
@@ -79,7 +79,7 @@ async fn test_round_trip_small_circuit() {
 
 #[monoio::test]
 async fn test_round_trip_multiple_blocks() {
-    let path = "/tmp/test_v5c_round_trip_multi.ckt";
+    let path = "/tmp/test_v5c_round_trip_multi.v5c";
     let memo = [1u8; 32];
 
     // Write enough gates for 2 full blocks + partial
@@ -131,7 +131,7 @@ async fn test_round_trip_multiple_blocks() {
 
 #[monoio::test]
 async fn test_arc_sharing_pattern() {
-    let path = "/tmp/test_v5c_arc_sharing.ckt";
+    let path = "/tmp/test_v5c_arc_sharing.v5c";
 
     // Write a circuit with exactly GATES_PER_BLOCK gates (1 full block)
     let mut writer = WriterV5c::new(path, 10, 1, [0u8; 32]).await.unwrap();
@@ -167,7 +167,7 @@ async fn test_arc_sharing_pattern() {
 
 #[monoio::test]
 async fn test_large_outputs() {
-    let path = "/tmp/test_v5c_large_outputs.ckt";
+    let path = "/tmp/test_v5c_large_outputs.v5c";
     let memo = [1u8; 32];
 
     // Create circuit with >256 KiB of outputs (requires multiple 256 KiB sections)
@@ -199,7 +199,7 @@ async fn test_large_outputs() {
 
 #[monoio::test]
 async fn test_checksum_verification() {
-    let path = "/tmp/test_v5c_checksum.ckt";
+    let path = "/tmp/test_v5c_checksum.v5c";
 
     // Write a circuit
     let mut writer = WriterV5c::new(path, 5, 2, [0u8; 32]).await.unwrap();
@@ -234,7 +234,7 @@ async fn test_checksum_verification() {
 
 #[monoio::test]
 async fn test_partial_last_block() {
-    let path = "/tmp/test_v5c_partial_last.ckt";
+    let path = "/tmp/test_v5c_partial_last.v5c";
 
     // Write exactly 1.5 blocks worth of gates
     let total_gates = GATES_PER_BLOCK + (GATES_PER_BLOCK / 2);
@@ -273,7 +273,7 @@ async fn test_partial_last_block() {
 
 #[monoio::test]
 async fn test_empty_circuit_rejected() {
-    let path = "/tmp/test_v5c_empty.ckt";
+    let path = "/tmp/test_v5c_empty.v5c";
 
     let writer = WriterV5c::new(path, 0, 0, [0u8; 32]).await.unwrap();
 
@@ -290,7 +290,7 @@ async fn test_empty_circuit_rejected() {
 
 #[monoio::test]
 async fn test_writer_validates_addresses() {
-    let path = "/tmp/test_v5c_validate_addr.ckt";
+    let path = "/tmp/test_v5c_validate_addr.v5c";
 
     let mut writer = WriterV5c::new(path, 10, 1, [0u8; 32]).await.unwrap();
 

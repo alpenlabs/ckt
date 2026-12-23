@@ -358,7 +358,7 @@ mod tests {
     use crate::v5::c::ALIGNMENT;
 
     async fn write_simple_circuit() -> Result<Vec<u8>> {
-        let path = "/tmp/test_v5c_write_simple.ckt";
+        let path = "/tmp/test_v5c_write_simple.v5c";
 
         // Create writer
         let mut writer = WriterV5c::new(path, 2, 1, [0u8; 32]).await?;
@@ -407,7 +407,7 @@ mod tests {
 
     #[monoio::test]
     async fn test_writer_validates_scratch_space() {
-        let path = "/tmp/test_v5c_scratch_space.ckt";
+        let path = "/tmp/test_v5c_scratch_space.v5c";
 
         let mut writer = WriterV5c::new(path, 2, 1, [0u8; 32]).await.unwrap();
         writer
