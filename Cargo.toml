@@ -10,8 +10,6 @@ members = [
   "util/adder",
   "util/gobbletest",
 ]
-# leaving out due to oldness:
-#   "util/cli",
 resolver = "3"
 
 [workspace.package]
