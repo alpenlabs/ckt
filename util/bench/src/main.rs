@@ -1,15 +1,30 @@
 //! Circuit level size histogram analyzer
 
 use std::collections::hash_map::Entry;
+use std::path::PathBuf;
 
 use ahash::{HashMap, HashMapExt};
 use ckt_fmtv5_types::v5::a::reader::CircuitReaderV5a;
 use ckt_lvl::slab::FakeSlabAllocator;
+use clap::Parser;
 use indicatif::ProgressBar;
+
+/// Analyze maximum concurrent slab allocations for a v5a circuit file.
+#[derive(Parser, Debug)]
+#[command(name = "bench", author, version, about, long_about = None)]
+struct Cli {
+    /// Input v5a circuit file path
+    #[arg(value_name = "INPUT")]
+    input: PathBuf,
+}
 
 #[monoio::main]
 async fn main() {
-    let mut reader = CircuitReaderV5a::open("/Users/user/g16.ckt").unwrap();
+    let cli = Cli::parse();
+    let mut reader = CircuitReaderV5a::open(&cli.input).unwrap_or_else(|e| {
+        eprintln!("Error opening {}: {e}", cli.input.display());
+        std::process::exit(1);
+    });
     let pb = ProgressBar::new(reader.header().total_gates());
 
     let perma_wires = reader.header().primary_inputs + 2;
@@ -57,5 +72,21 @@ fn lookup_wire(
         _ => {
             *creds_remaining -= 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_input_path() {
+        let cli = Cli::try_parse_from(["bench", "/tmp/circuit.v5a"]).unwrap();
+        assert_eq!(cli.input, PathBuf::from("/tmp/circuit.v5a"));
+    }
+
+    #[test]
+    fn cli_requires_input_path() {
+        assert!(Cli::try_parse_from(["bench"]).is_err());
     }
 }
