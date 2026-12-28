@@ -1,6 +1,7 @@
 use std::io::{Error, ErrorKind, Read, Result};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use blake3::Hasher;
@@ -12,6 +13,10 @@ use crate::v5::a::{
     BLOCK_SIZE_BYTES, GATES_PER_BLOCK, GateV5a, HEADER_SIZE_V5A, HeaderV5a, parse_header,
 };
 use crate::v5::decode_block_v5a;
+use crate::v5::io_util::{
+    IoErrorSlot, ReadExactOutcome, next_triple_buf, read_exact_aligned, stop_requested,
+    store_io_error, take_io_error,
+};
 use cynosure::site_d::triplebuffer::{
     AlignedBuffer, BufferStats, TripleBufReader, TripleBufWriter, triple_buffer_aligned,
 };
@@ -82,6 +87,9 @@ pub struct CircuitReaderV5a {
     // Triple buffer + IO thread
     reader: TripleBufReader<u8>,
     stop_tx: Option<AsyncSender<()>>,
+    io_done_rx: AsyncReceiver<()>,
+    io_error: IoErrorSlot,
+    io_failed: bool,
     io_jh: Option<thread::JoinHandle<()>>,
 
     // Current buffer window
@@ -110,37 +118,51 @@ impl CircuitReaderV5a {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path_ref = path.as_ref();
         let mut f = std::fs::OpenOptions::new().read(true).open(path_ref)?;
+        let file_size = f.metadata()?.len();
 
         // Header
         let mut hdr_bytes = [0u8; HEADER_SIZE_V5A];
         f.read_exact(&mut hdr_bytes)?;
         let header = parse_header(&hdr_bytes)?;
 
-        // Outputs region
-        let outputs_bytes_len = (header.num_outputs as usize)
+        // Validate outputs byte length against file_size BEFORE allocating outputs buffer.
+        let outputs_bytes_u64 = header
+            .num_outputs
             .checked_mul(5)
             .ok_or_else(|| Error::new(ErrorKind::InvalidData, "outputs length overflow"))?;
+        let start_off = (HEADER_SIZE_V5A as u64)
+            .checked_add(outputs_bytes_u64)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "outputs end offset overflow"))?;
+        if start_off > file_size {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "file truncated before end of outputs section",
+            ));
+        }
+
+        // Stream boundaries for gate region (blocks area)
+        let total_gates = header
+            .try_total_gates()
+            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "total gate count overflow"))?;
+        let blocks_total = total_gates.div_ceil(GATES_PER_BLOCK as u64);
+        let gate_region_bytes = blocks_total
+            .checked_mul(BLOCK_SIZE_BYTES as u64)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "gate region bytes overflow"))?;
+        let end_off = start_off
+            .checked_add(gate_region_bytes)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "gate region end offset overflow"))?;
+
+        let outputs_bytes_len = usize::try_from(outputs_bytes_u64)
+            .map_err(|_| Error::new(ErrorKind::InvalidData, "outputs length exceeds usize"))?;
         let mut outputs_bytes = vec![0u8; outputs_bytes_len];
         if outputs_bytes_len > 0 {
             f.read_exact(&mut outputs_bytes)?;
         }
         let outputs = decode_outputs_le40(&outputs_bytes)?;
 
-        // Stream boundaries for gate region (blocks area)
-        let total_gates = header.total_gates();
-        let blocks_total = total_gates.div_ceil(GATES_PER_BLOCK as u64);
-        let gate_region_bytes = (blocks_total as usize)
-            .checked_mul(BLOCK_SIZE_BYTES)
-            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "gate region bytes overflow"))?
-            as u64;
-
         // Triple buffer and IO thread
         let (mut writer, reader, writer_buf) =
             triple_buffer_aligned::<u8>(BUFFER_SIZE, BUFFER_ALIGN);
-
-        // Gate region file offsets
-        let start_off = HEADER_SIZE_V5A as u64 + outputs_bytes_len as u64;
-        let end_off = start_off + gate_region_bytes;
 
         // Aligned O_DIRECT region [aligned_start, aligned_end)
         let aligned_mask = (BUFFER_ALIGN as u64) - 1;
@@ -151,9 +173,14 @@ impl CircuitReaderV5a {
 
         // Async stop channel for IO thread
         let (stop_tx, stop_rx) = bounded_async(1);
+        let (io_done_tx, io_done_rx) = bounded_async::<()>(1);
+        let io_error: IoErrorSlot = Arc::new(Mutex::new(None));
+        let io_error_thread = Arc::clone(&io_error);
         let io_path = path_ref.to_path_buf();
 
         let jh = thread::spawn(move || {
+            // Dropped only after any terminal error is stored in `io_error_thread`.
+            let _done_guard = io_done_tx;
             if let Err(e) = io_thread_run(
                 io_path,
                 aligned_start,
@@ -163,7 +190,7 @@ impl CircuitReaderV5a {
                 stop_rx,
                 writer_buf,
             ) {
-                eprintln!("v5a IO thread error: {e}");
+                store_io_error(&io_error_thread, e);
             }
         });
 
@@ -173,6 +200,9 @@ impl CircuitReaderV5a {
             gates_remaining: total_gates,
             reader,
             stop_tx: Some(stop_tx),
+            io_done_rx,
+            io_error,
+            io_failed: false,
             io_jh: Some(jh),
             cur_buf: None,
             cur_pos: 0,
@@ -202,6 +232,10 @@ impl CircuitReaderV5a {
     // Returns Ok(None) on end-of-stream.
     pub async fn next_block_soa(&mut self) -> Result<Option<DecodedBlockSoA<'_>>> {
         if self.gates_remaining == 0 {
+            if let Some(err) = take_io_error(&self.io_error) {
+                self.io_failed = true;
+                return Err(err);
+            }
             return Ok(None);
         }
 
@@ -283,8 +317,14 @@ impl CircuitReaderV5a {
         while filled < BLOCK_SIZE_BYTES {
             // Acquire/refresh current buffer if empty or exhausted
             if self.cur_buf.is_none() || self.cur_pos >= self.cur_buf.as_ref().unwrap().len() {
-                let prev = self.cur_buf.take();
-                let next = self.reader.next(prev).await;
+                let next = next_triple_buf(
+                    &mut self.reader,
+                    &mut self.cur_buf,
+                    &self.io_done_rx,
+                    &self.io_error,
+                    &mut self.io_failed,
+                )
+                .await?;
                 self.cur_buf = Some(next);
                 self.cur_pos = 0;
 
@@ -294,8 +334,14 @@ impl CircuitReaderV5a {
                     if b.len() <= self.prefix_skip {
                         // Entire chunk is prefix; consume it and fetch next
                         self.prefix_skip -= b.len();
-                        let prev = self.cur_buf.take();
-                        let next = self.reader.next(prev).await;
+                        let next = next_triple_buf(
+                            &mut self.reader,
+                            &mut self.cur_buf,
+                            &self.io_done_rx,
+                            &self.io_error,
+                            &mut self.io_failed,
+                        )
+                        .await?;
                         self.cur_buf = Some(next);
                         self.cur_pos = 0;
                         continue;
@@ -312,8 +358,14 @@ impl CircuitReaderV5a {
             let avail = b.len().saturating_sub(self.cur_pos);
             if avail == 0 {
                 // No data in current chunk; fetch another
-                let prev = self.cur_buf.take();
-                let next = self.reader.next(prev).await;
+                let next = next_triple_buf(
+                    &mut self.reader,
+                    &mut self.cur_buf,
+                    &self.io_done_rx,
+                    &self.io_error,
+                    &mut self.io_failed,
+                )
+                .await?;
                 self.cur_buf = Some(next);
                 self.cur_pos = 0;
                 continue;
@@ -350,17 +402,6 @@ impl Drop for CircuitReaderV5a {
 
 // ================= IO thread with monoio and O_DIRECT + async stop =================
 
-/// Whether the reader asked the I/O thread to stop (or went away).
-///
-/// Only consulted *between* reads. An in-flight `read_at` hands `buf` to the
-/// kernel until its CQE is reaped, so the read future must never be dropped
-/// mid-flight: the runtime teardown that follows frees the buffer while the
-/// kernel is still writing into it (heap corruption, SIGSEGV in unrelated
-/// frees). Cancelling `publish` is fine — it is an in-process handoff.
-fn stop_requested(stop: &AsyncReceiver<()>) -> bool {
-    !matches!(stop.try_recv(), Ok(None))
-}
-
 fn io_thread_run(
     path: PathBuf,
     aligned_start: u64,
@@ -372,8 +413,7 @@ fn io_thread_run(
 ) -> Result<()> {
     monoio::RuntimeBuilder::<FusionDriver>::new()
         .enable_timer()
-        .build()
-        .unwrap()
+        .build()?
         .block_on(async move {
             let mut stop_rx = pin!(stop_rx);
 
@@ -390,6 +430,11 @@ fn io_thread_run(
             }
 
             // Attempt O_DIRECT open
+            #[cfg(target_os = "linux")]
+            let direct_align = Some(BUFFER_ALIGN);
+            #[cfg(not(target_os = "linux"))]
+            let direct_align = None;
+
             let direct = {
                 let mut opts = monoio::fs::OpenOptions::new();
                 opts.read(true);
@@ -405,24 +450,30 @@ fn io_thread_run(
                 // 1) O_DIRECT aligned region
                 let mut off = aligned_start;
                 let mut buf = write_buf;
+                let mut buffered_fallback: Option<monoio::fs::File> = None;
 
                 while off < aligned_end {
-                    if stop_requested(&stop_rx) {
-                        return Ok(());
-                    }
-                    let (res, b) = file.read_at(buf, off).await;
-                    buf = b;
-                    let n = res?;
-                    if n == 0 {
-                        return Err(Error::new(
-                            ErrorKind::UnexpectedEof,
-                            "EOF during O_DIRECT region",
-                        ));
-                    }
-                    off += n as u64;
+                    let target_len = (aligned_end - off).min(buf.capacity() as u64) as usize;
+                    let filled_buf = match read_exact_aligned(
+                        &file,
+                        Some(path.as_path()),
+                        &mut buffered_fallback,
+                        direct_align,
+                        buf,
+                        off,
+                        target_len,
+                        &stop_rx,
+                        "EOF during O_DIRECT region",
+                    )
+                    .await?
+                    {
+                        ReadExactOutcome::Filled(b) => b,
+                        ReadExactOutcome::Stopped => return Ok(()),
+                    };
+                    off += target_len as u64;
 
                     // publish (race with stop)
-                    if let Some(next) = publish_until_stop(writer, buf, &mut stop_rx).await {
+                    if let Some(next) = publish_until_stop(writer, filled_buf, &mut stop_rx).await {
                         buf = next;
                     } else {
                         return Ok(());
@@ -434,18 +485,34 @@ fn io_thread_run(
                     if stop_requested(&stop_rx) {
                         return Ok(());
                     }
-                    let mut opts = monoio::fs::OpenOptions::new();
-                    opts.read(true);
-                    let file_tail = opts.open(&path).await?;
-
-                    let (res, b) = file_tail.read_at(buf, aligned_end).await;
-                    buf = b;
-                    let n = res?;
-                    if n == 0 {
-                        return Err(Error::new(ErrorKind::UnexpectedEof, "EOF on buffered tail"));
+                    if buffered_fallback.is_none() {
+                        let mut opts = monoio::fs::OpenOptions::new();
+                        opts.read(true);
+                        buffered_fallback = Some(opts.open(&path).await?);
                     }
+                    let file_tail = buffered_fallback
+                        .as_ref()
+                        .expect("buffered tail file initialized above");
+                    let mut no_fallback = None;
+
+                    let filled_buf = match read_exact_aligned(
+                        file_tail,
+                        None,
+                        &mut no_fallback,
+                        None,
+                        buf,
+                        aligned_end,
+                        tail_len,
+                        &stop_rx,
+                        "EOF on buffered tail",
+                    )
+                    .await?
+                    {
+                        ReadExactOutcome::Filled(b) => b,
+                        ReadExactOutcome::Stopped => return Ok(()),
+                    };
                     // Publish tail; reader will only consume required bytes
-                    let _ = publish_until_stop(writer, buf, &mut stop_rx).await;
+                    let _ = publish_until_stop(writer, filled_buf, &mut stop_rx).await;
                 }
 
                 Ok(())
@@ -458,23 +525,29 @@ fn io_thread_run(
                 let mut off = aligned_start;
                 let end = aligned_end + tail_len as u64;
                 let mut buf = write_buf;
+                let mut no_fallback = None;
 
                 while off < end {
-                    if stop_requested(&stop_rx) {
-                        return Ok(());
-                    }
-                    let (res, b) = file.read_at(buf, off).await;
-                    buf = b;
-                    let n = res?;
-                    if n == 0 {
-                        return Err(Error::new(
-                            ErrorKind::UnexpectedEof,
-                            "EOF in fallback stream",
-                        ));
-                    }
-                    off += n as u64;
+                    let target_len = (end - off).min(buf.capacity() as u64) as usize;
+                    let filled_buf = match read_exact_aligned(
+                        &file,
+                        None,
+                        &mut no_fallback,
+                        None,
+                        buf,
+                        off,
+                        target_len,
+                        &stop_rx,
+                        "EOF in fallback stream",
+                    )
+                    .await?
+                    {
+                        ReadExactOutcome::Filled(b) => b,
+                        ReadExactOutcome::Stopped => return Ok(()),
+                    };
+                    off += target_len as u64;
 
-                    if let Some(next) = publish_until_stop(writer, buf, &mut stop_rx).await {
+                    if let Some(next) = publish_until_stop(writer, filled_buf, &mut stop_rx).await {
                         buf = next;
                     } else {
                         return Ok(());
@@ -489,6 +562,7 @@ fn io_thread_run(
 /// Verifies the checksum of a v5a file
 pub async fn verify_v5a_checksum(path: impl AsRef<Path>) -> Result<bool> {
     let path = path.as_ref();
+    let file_size = std::fs::metadata(path)?.len();
 
     let mut opts = monoio::fs::OpenOptions::new();
     opts.read(true);
@@ -503,23 +577,43 @@ pub async fn verify_v5a_checksum(path: impl AsRef<Path>) -> Result<bool> {
         .map_err(|_| Error::new(ErrorKind::InvalidData, "header size mismatch"))?;
     let hdr = parse_header(&header)?;
     let file_checksum = &header[40..72];
-    let outputs_len = (hdr.num_outputs as usize)
+
+    let outputs_bytes_u64 = hdr
+        .num_outputs
         .checked_mul(5)
         .ok_or_else(|| Error::new(ErrorKind::InvalidData, "outputs length overflow"))?;
+    let start_off = (HEADER_SIZE_V5A as u64)
+        .checked_add(outputs_bytes_u64)
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "outputs end offset overflow"))?;
+    let total_gates = hdr
+        .try_total_gates()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "total gate count overflow"))?;
+    let blocks_total = total_gates.div_ceil(GATES_PER_BLOCK as u64);
+    let blocks_bytes_u64 = blocks_total
+        .checked_mul(BLOCK_SIZE_BYTES as u64)
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "blocks bytes overflow"))?;
+    let expected_end = start_off
+        .checked_add(blocks_bytes_u64)
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "expected file size overflow"))?;
+    if expected_end > file_size {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "file truncated before declared outputs/blocks end",
+        ));
+    }
+
+    let outputs_len = usize::try_from(outputs_bytes_u64)
+        .map_err(|_| Error::new(ErrorKind::InvalidData, "outputs length exceeds usize"))?;
+    let blocks_bytes = usize::try_from(blocks_bytes_u64)
+        .map_err(|_| Error::new(ErrorKind::InvalidData, "blocks bytes exceed usize"))?;
 
     let mut hasher = Hasher::new();
 
     // Checksum order: blocks || outputs || header
 
     // 1. Blocks region
-    let total_gates = hdr.total_gates();
-    let blocks_total = total_gates.div_ceil(GATES_PER_BLOCK as u64);
-    let blocks_bytes = (blocks_total as usize)
-        .checked_mul(BLOCK_SIZE_BYTES)
-        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "blocks bytes overflow"))?;
-
     if blocks_bytes > 0 {
-        let start = (HEADER_SIZE_V5A + outputs_len) as u64;
+        let start = start_off;
         let chunk = 1 << 20;
         let mut off = 0usize;
         while off < blocks_bytes {
@@ -786,5 +880,82 @@ mod tests {
         f.write_all(&[b[0] ^ 0xFF]).unwrap();
 
         assert!(!verify_v5a_checksum(&path).await.unwrap());
+    }
+
+    #[monoio::test]
+    async fn reader_truncated_gate_region_propagates_io_error() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("truncated_gates.v5a");
+
+        // Write 2 blocks (256 + 10 = 266 gates), then truncate in the middle of block 0
+        // so open() parses header + outputs cleanly while the background I/O thread hits UnexpectedEof.
+        let gates: Vec<_> = (0..(GATES_PER_BLOCK as u64 + 10)).map(mk_gate).collect();
+        write_file(&path, 2, vec![4], [0u8; 32], &gates).await;
+
+        let truncated_len = (HEADER_SIZE_V5A + 5 + 100) as u64;
+        StdOpen::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(truncated_len)
+            .unwrap();
+
+        let mut reader = CircuitReaderV5a::open(&path).unwrap();
+        let err = match reader.next_block_soa().await {
+            Ok(_) => panic!("expected UnexpectedEof error from truncated v5a file"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+    }
+
+    fn make_raw_v5a_header(
+        xor_gates: u64,
+        and_gates: u64,
+        primary_inputs: u64,
+        num_outputs: u64,
+    ) -> [u8; HEADER_SIZE_V5A] {
+        let mut raw = [0u8; HEADER_SIZE_V5A];
+        raw[0..4].copy_from_slice(&crate::v5::a::MAGIC);
+        raw[4] = crate::v5::a::VERSION;
+        raw[5] = crate::v5::a::FORMAT_TYPE_A;
+        raw[72..80].copy_from_slice(&xor_gates.to_le_bytes());
+        raw[80..88].copy_from_slice(&and_gates.to_le_bytes());
+        raw[88..96].copy_from_slice(&primary_inputs.to_le_bytes());
+        raw[96..104].copy_from_slice(&num_outputs.to_le_bytes());
+        raw
+    }
+
+    #[test]
+    fn reader_rejects_overflowing_v5a_gate_counts_without_panic() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("overflow_gates.v5a");
+        let raw = make_raw_v5a_header(u64::MAX, 1, 0, 0);
+        std::fs::write(&path, raw).unwrap();
+
+        let err = match CircuitReaderV5a::open(&path) {
+            Ok(_) => panic!("overflowing xor_gates + and_gates must fail without panic"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+    }
+
+    #[monoio::test]
+    async fn reader_and_verify_reject_huge_num_outputs_on_small_v5a_without_oom() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("huge_outputs_104b.v5a");
+        // 10 billion outputs claims 50 GB inside a 104-byte file.
+        let raw = make_raw_v5a_header(0, 0, 2, 10_000_000_000);
+        std::fs::write(&path, raw).unwrap();
+
+        let open_err = match CircuitReaderV5a::open(&path) {
+            Ok(_) => panic!("huge num_outputs on 104-byte file must fail before allocating"),
+            Err(e) => e,
+        };
+        assert_eq!(open_err.kind(), ErrorKind::InvalidData);
+
+        let verify_err = verify_v5a_checksum(&path)
+            .await
+            .expect_err("verify_v5a_checksum must reject huge num_outputs before allocating");
+        assert_eq!(verify_err.kind(), ErrorKind::InvalidData);
     }
 }

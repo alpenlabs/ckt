@@ -9,6 +9,7 @@
 
 pub mod a;
 pub mod c;
+pub(crate) mod io_util;
 pub mod scalar;
 
 // Decoder module is private - callers use dispatch functions

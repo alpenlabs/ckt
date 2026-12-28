@@ -13,8 +13,10 @@ cynosure = { version = "0.7", optional = true, default-features = false, feature
   "monoio-0_2",
 ] }
 kanal = { workspace = true, optional = true }
-libc.workspace = true
 monoio = { version = "0.2.4", features = ["sync"], optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 monoio = { version = "0.2.4", features = ["sync"] }

@@ -1,6 +1,112 @@
+use std::fmt;
 use std::io::{self, Error, ErrorKind};
 
 use super::constants::*;
+
+/// Typed validation error returned by [`HeaderV5c::validate`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeaderV5cError {
+    /// Header magic bytes did not match `"Zk2u"`.
+    InvalidMagic { expected: [u8; 4], found: [u8; 4] },
+    /// Header format version did not match the v5 version byte.
+    InvalidVersion { expected: u8, found: u8 },
+    /// Header format type did not match v5c (`0x02`).
+    InvalidFormatType { expected: u8, found: u8 },
+    /// Secondary magic bytes did not match `"nkas"`.
+    InvalidNkas { expected: [u8; 4], found: [u8; 4] },
+    /// Reserved bytes were non-zero.
+    NonZeroReserved { found: [u8; 6] },
+    /// `xor_gates + and_gates` overflowed `u64`.
+    TotalGatesOverflow { xor_gates: u64, and_gates: u64 },
+    /// `total_gates + primary_inputs` overflowed `u64`.
+    TotalGatesPlusInputsOverflow {
+        total_gates: u64,
+        primary_inputs: u64,
+    },
+    /// `num_outputs` exceeded `total_gates + primary_inputs`.
+    TooManyOutputs { num_outputs: u64, max_outputs: u64 },
+    /// Padded outputs byte size overflowed `u64`.
+    OutputsLengthOverflow { num_outputs: u64 },
+    /// `total_blocks * BLOCK_SIZE` overflowed `u64`.
+    GateRegionLengthOverflow { total_blocks: u64 },
+    /// Total file size (`ALIGNMENT + outputs_padded + gate_region`) overflowed `u64`.
+    FileSizeOverflow,
+    /// `scratch_space` exceeded [`MAX_MEMORY_ADDRESS`].
+    ScratchSpaceExceedsMax { scratch_space: u64, max: u64 },
+}
+
+impl fmt::Display for HeaderV5cError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidMagic { expected, found } => {
+                write!(
+                    f,
+                    "Invalid magic bytes: expected {expected:?}, got {found:?}"
+                )
+            }
+            Self::InvalidVersion { expected, found } => {
+                write!(f, "Invalid version: expected {expected}, got {found}")
+            }
+            Self::InvalidFormatType { expected, found } => {
+                write!(f, "Invalid format type: expected {expected}, got {found}")
+            }
+            Self::InvalidNkas { expected, found } => {
+                write!(
+                    f,
+                    "Invalid nkas bytes: expected {expected:?}, got {found:?}"
+                )
+            }
+            Self::NonZeroReserved { found } => {
+                write!(f, "Reserved2 field must be zero, got {found:?}")
+            }
+            Self::TotalGatesOverflow {
+                xor_gates,
+                and_gates,
+            } => {
+                write!(
+                    f,
+                    "Total gate count overflow: {xor_gates} + {and_gates} exceeds u64"
+                )
+            }
+            Self::TotalGatesPlusInputsOverflow {
+                total_gates,
+                primary_inputs,
+            } => {
+                write!(
+                    f,
+                    "Total gates plus primary inputs overflow: {total_gates} + {primary_inputs} exceeds u64"
+                )
+            }
+            Self::TooManyOutputs {
+                num_outputs,
+                max_outputs,
+            } => {
+                write!(
+                    f,
+                    "Too many outputs ({num_outputs}) for gate and input count ({max_outputs})"
+                )
+            }
+            Self::OutputsLengthOverflow { num_outputs } => {
+                write!(f, "Outputs byte length overflow for {num_outputs} outputs")
+            }
+            Self::GateRegionLengthOverflow { total_blocks } => {
+                write!(
+                    f,
+                    "Gate region byte length overflow for {total_blocks} blocks"
+                )
+            }
+            Self::FileSizeOverflow => write!(f, "Total v5c file size overflows u64"),
+            Self::ScratchSpaceExceedsMax { scratch_space, max } => {
+                write!(
+                    f,
+                    "Scratch space {scratch_space} exceeds maximum addressable memory {max}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for HeaderV5cError {}
 
 /// Header structure for v5c format (120 bytes)
 ///
@@ -45,11 +151,21 @@ impl HeaderV5c {
         }
     }
 
-    /// Get total number of gates
+    /// Returns the total number of gates (`xor_gates + and_gates`), or `None` on overflow.
+    pub fn try_total_gates(&self) -> Option<u64> {
+        self.xor_gates.checked_add(self.and_gates)
+    }
+
+    /// Returns the total number of 256 KiB blocks (including any partial block), or `None` on overflow.
+    pub fn try_total_blocks(&self) -> Option<u64> {
+        Some(self.try_total_gates()?.div_ceil(GATES_PER_BLOCK as u64))
+    }
+
+    /// Get total number of gates.
+    ///
+    /// Validated headers (such as those returned by [`Self::from_bytes`]) are guaranteed not to overflow.
     pub fn total_gates(&self) -> u64 {
-        self.xor_gates
-            .checked_add(self.and_gates)
-            .expect("total gate overflow")
+        self.try_total_gates().expect("total gate overflow")
     }
 
     /// Get the number of full blocks
@@ -64,67 +180,102 @@ impl HeaderV5c {
 
     /// Get total number of blocks (including partial)
     pub fn total_blocks(&self) -> u64 {
-        self.total_gates().div_ceil(GATES_PER_BLOCK as u64)
+        self.try_total_blocks().expect("total gate overflow")
     }
 
-    /// Validate the header
-    pub fn validate(&self) -> Result<(), String> {
+    /// Validate the header without panicking on corrupt or overflowing metadata fields.
+    pub fn validate(&self) -> Result<(), HeaderV5cError> {
         // Check magic bytes
         if self.magic != MAGIC {
-            return Err(format!(
-                "Invalid magic bytes: expected {:?}, got {:?}",
-                MAGIC, self.magic
-            ));
+            return Err(HeaderV5cError::InvalidMagic {
+                expected: MAGIC,
+                found: self.magic,
+            });
         }
 
         // Check version
         if self.version != VERSION {
-            return Err(format!(
-                "Invalid version: expected {}, got {}",
-                VERSION, self.version
-            ));
+            return Err(HeaderV5cError::InvalidVersion {
+                expected: VERSION,
+                found: self.version,
+            });
         }
 
         // Check format type
         if self.format_type != FORMAT_TYPE {
-            return Err(format!(
-                "Invalid format type: expected {}, got {}",
-                FORMAT_TYPE, self.format_type
-            ));
+            return Err(HeaderV5cError::InvalidFormatType {
+                expected: FORMAT_TYPE,
+                found: self.format_type,
+            });
         }
 
         // Check nkas field
         if self.nkas != NKAS {
-            return Err(format!(
-                "Invalid nkas bytes: expected {:?}, got {:?}",
-                NKAS, self.nkas
-            ));
+            return Err(HeaderV5cError::InvalidNkas {
+                expected: NKAS,
+                found: self.nkas,
+            });
         }
 
         // Check reserved2 field
         if self.reserved2 != [0; 6] {
-            return Err(format!(
-                "Reserved2 field must be zero, got {:?}",
-                self.reserved2
-            ));
+            return Err(HeaderV5cError::NonZeroReserved {
+                found: self.reserved2,
+            });
         }
 
         // Check for gate count overflow
-        if self.total_gates() == u64::MAX {
-            return Err("Total gate count would overflow".to_string());
+        let total_gates = self
+            .try_total_gates()
+            .ok_or(HeaderV5cError::TotalGatesOverflow {
+                xor_gates: self.xor_gates,
+                and_gates: self.and_gates,
+            })?;
+
+        // Check number of outputs with overflow-safe addition
+        let max_outputs = total_gates.checked_add(self.primary_inputs).ok_or(
+            HeaderV5cError::TotalGatesPlusInputsOverflow {
+                total_gates,
+                primary_inputs: self.primary_inputs,
+            },
+        )?;
+        if self.num_outputs > max_outputs {
+            return Err(HeaderV5cError::TooManyOutputs {
+                num_outputs: self.num_outputs,
+                max_outputs,
+            });
         }
 
-        // Check number of outputs
-        if self.num_outputs > self.total_gates() + self.primary_inputs {
-            return Err("Too many outputs for gate and input count".to_string());
-        }
+        // Check outputs byte length and 256 KiB alignment padding
+        let outputs_bytes = self
+            .num_outputs
+            .checked_mul(OUTPUT_ENTRY_SIZE as u64)
+            .ok_or(HeaderV5cError::OutputsLengthOverflow {
+                num_outputs: self.num_outputs,
+            })?;
+        let outputs_padded_bytes = outputs_bytes
+            .div_ceil(ALIGNMENT as u64)
+            .checked_mul(ALIGNMENT as u64)
+            .ok_or(HeaderV5cError::OutputsLengthOverflow {
+                num_outputs: self.num_outputs,
+            })?;
+
+        // Check gate region size (total_blocks * BLOCK_SIZE) and total file size
+        let total_blocks = total_gates.div_ceil(GATES_PER_BLOCK as u64);
+        let gate_region_bytes = total_blocks
+            .checked_mul(BLOCK_SIZE as u64)
+            .ok_or(HeaderV5cError::GateRegionLengthOverflow { total_blocks })?;
+        (ALIGNMENT as u64)
+            .checked_add(outputs_padded_bytes)
+            .and_then(|n| n.checked_add(gate_region_bytes))
+            .ok_or(HeaderV5cError::FileSizeOverflow)?;
 
         // Validate scratch space
         if self.scratch_space > MAX_MEMORY_ADDRESS {
-            return Err(format!(
-                "Scratch space {} exceeds maximum addressable memory {}",
-                self.scratch_space, MAX_MEMORY_ADDRESS
-            ));
+            return Err(HeaderV5cError::ScratchSpaceExceedsMax {
+                scratch_space: self.scratch_space,
+                max: MAX_MEMORY_ADDRESS,
+            });
         }
 
         Ok(())
@@ -319,5 +470,66 @@ impl HeaderV5c {
 impl Default for HeaderV5c {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_rejects_overflowing_gate_counts_without_panic() {
+        let mut header = HeaderV5c::new();
+        header.xor_gates = u64::MAX;
+        header.and_gates = 1;
+        assert_eq!(header.try_total_gates(), None);
+        assert_eq!(header.try_total_blocks(), None);
+        assert_eq!(
+            header.validate(),
+            Err(HeaderV5cError::TotalGatesOverflow {
+                xor_gates: u64::MAX,
+                and_gates: 1,
+            })
+        );
+
+        let raw = header.to_bytes();
+        let err = HeaderV5c::from_bytes(&raw).expect_err("from_bytes must reject overflow");
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn validate_rejects_total_gates_plus_inputs_overflow_without_panic() {
+        let mut header = HeaderV5c::new();
+        header.xor_gates = u64::MAX - 10;
+        header.primary_inputs = 20;
+        assert_eq!(
+            header.validate(),
+            Err(HeaderV5cError::TotalGatesPlusInputsOverflow {
+                total_gates: u64::MAX - 10,
+                primary_inputs: 20,
+            })
+        );
+    }
+
+    #[test]
+    fn validate_rejects_gate_region_and_outputs_overflow_without_panic() {
+        // Gate region (total_blocks * BLOCK_SIZE) overflow
+        let mut gate_ovf = HeaderV5c::new();
+        gate_ovf.xor_gates = u64::MAX / 2;
+        assert!(matches!(
+            gate_ovf.validate(),
+            Err(HeaderV5cError::GateRegionLengthOverflow { .. })
+        ));
+
+        // Outputs byte length (num_outputs * 4) overflow
+        let mut out_ovf = HeaderV5c::new();
+        out_ovf.primary_inputs = u64::MAX / 2;
+        out_ovf.num_outputs = u64::MAX / 2;
+        assert_eq!(
+            out_ovf.validate(),
+            Err(HeaderV5cError::OutputsLengthOverflow {
+                num_outputs: u64::MAX / 2,
+            })
+        );
     }
 }
