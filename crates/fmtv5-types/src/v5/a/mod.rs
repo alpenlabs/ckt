@@ -70,10 +70,16 @@ pub struct HeaderV5a {
 }
 
 impl HeaderV5a {
+    /// Returns the total number of gates (`xor_gates + and_gates`), or `None` on overflow.
+    pub fn try_total_gates(&self) -> Option<u64> {
+        self.xor_gates.checked_add(self.and_gates)
+    }
+
+    /// Returns the total number of gates (`xor_gates + and_gates`).
+    ///
+    /// Headers parsed via [`reader::CircuitReaderV5a::open`] are validated not to overflow.
     pub fn total_gates(&self) -> u64 {
-        self.xor_gates
-            .checked_add(self.and_gates)
-            .expect("total gate overflow")
+        self.try_total_gates().expect("total gate overflow")
     }
 }
 
@@ -107,6 +113,13 @@ fn parse_header(bytes: &[u8; HEADER_SIZE_V5A]) -> io::Result<HeaderV5a> {
     let and_gates = u64::from_le_bytes(bytes[80..88].try_into().unwrap());
     let primary_inputs = u64::from_le_bytes(bytes[88..96].try_into().unwrap());
     let num_outputs = u64::from_le_bytes(bytes[96..104].try_into().unwrap());
+
+    if xor_gates.checked_add(and_gates).is_none() {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "total gate count overflow",
+        ));
+    }
 
     Ok(HeaderV5a {
         magic: MAGIC,

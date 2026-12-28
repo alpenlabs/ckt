@@ -3,7 +3,7 @@
 mod cli;
 
 use ckt_lvl::prealloc;
-use cli::{Cli, Command};
+use cli::{Cli, Command, OutputFormat};
 
 use mimalloc::MiMalloc;
 
@@ -20,13 +20,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn run_prealloc(args: cli::PreallocCommand) -> Result<(), Box<dyn std::error::Error>> {
-    println!("Circuit Preallocation - v5a to v5c Converter");
-    println!("=============================================");
-    println!("Input:  {}", args.input.display());
-    println!("Output: {}", args.output.display());
-    println!();
+    match args.format {
+        OutputFormat::V5c => {
+            println!("Circuit Preallocation - v5a to v5c Converter");
+            println!("=============================================");
+            println!("Input:  {}", args.input.display());
+            println!("Output: {}", args.output.display());
+            println!();
 
-    prealloc::prealloc(args.input.to_str().unwrap(), args.output.to_str().unwrap()).await;
+            prealloc::try_prealloc(&args.input, &args.output).await?;
+        }
+        OutputFormat::V6 => {
+            println!("Circuit Preallocation - v5a to v6 Converter");
+            println!("=============================================");
+            println!("Input:      {}", args.input.display());
+            println!("Output:     {}", args.output.display());
+            println!("Zstd level: {}", args.zstd_level);
+            println!();
+
+            let meta =
+                prealloc::try_prealloc_v6(&args.input, &args.output, args.zstd_level).await?;
+            println!(
+                "Written v6: {} gates ({} XOR, {} AND), scratch_space={}, sink_slot={}",
+                meta.total_gates()?,
+                meta.xor_gates,
+                meta.and_gates,
+                meta.scratch_space,
+                meta.sink_slot,
+            );
+        }
+    }
 
     println!();
     println!("Conversion complete!");

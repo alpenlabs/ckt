@@ -6,11 +6,18 @@ edition = "2021"
 [dependencies]
 ahash.workspace = true
 ckt-fmtv5-types = { workspace = true, features = ["v5"] }
+ckt-fmtv6.workspace = true
 clap.workspace = true
 indicatif.workspace = true
 mimalloc.workspace = true
 monoio.workspace = true
 roaring.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+bitvec.workspace = true
+ckt-gobble.workspace = true
+tempfile.workspace = true
 
 [[bin]]
 name = "lvl"
